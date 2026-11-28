@@ -841,6 +841,24 @@ fn build_unix_shell(
 // can rebuild its screen, and delivery is flow-controlled with client ACKs.
 // ---------------------------------------------------------------------------
 
+/// How far into a new session's output ConPTY's startup cursor query is looked for.
+const STARTUP_DSR_WINDOW: usize = 512;
+
+/// ConPTY (current Windows console hosts) opens every session with a cursor-position query
+/// (`ESC[6n`) and renders nothing until it is answered. A shell spawned before any client is
+/// attached (the prewarmed first tab) would hand that query to whichever client attaches later,
+/// inside the history replay, where the client's reply is deliberately muted, and the shell
+/// would stay blank forever. The backend answers it instead: a new console's cursor is at the
+/// origin. Returns the chunk without the query when it holds one.
+fn take_startup_dsr(chunk: &[u8]) -> Option<Vec<u8>> {
+    const DSR: &[u8] = b"\x1b[6n";
+    let at = chunk.windows(DSR.len()).position(|w| w == DSR)?;
+    let mut rest = Vec::with_capacity(chunk.len() - DSR.len());
+    rest.extend_from_slice(&chunk[..at]);
+    rest.extend_from_slice(&chunk[at + DSR.len()..]);
+    Some(rest)
+}
+
 /// Set once app exit begins; no new shell is spawned after that.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -1098,6 +1116,8 @@ fn spawn_session(
         let session = session.clone();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 32 * 1024];
+            // Bytes still to scan for ConPTY's startup cursor query (see `take_startup_dsr`).
+            let mut startup_scan = if cfg!(windows) { STARTUP_DSR_WINDOW } else { 0 };
             loop {
                 while !session.exited.load(Ordering::SeqCst) && session.slowest_lag() > FLOOD_LIMIT
                 {
@@ -1106,9 +1126,21 @@ fn spawn_session(
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let mut chunk = &buf[..n];
+                        let answered;
+                        if startup_scan > 0 {
+                            if let Some(rest) = take_startup_dsr(chunk) {
+                                startup_scan = 0;
+                                let _ = session.cmd_tx.send(PtyCmd::Input(b"\x1b[1;1R".to_vec()));
+                                answered = rest;
+                                chunk = &answered;
+                            } else {
+                                startup_scan = startup_scan.saturating_sub(n);
+                            }
+                        }
                         let end = {
                             let mut ring = session.ring.lock().unwrap();
-                            ring.push(&buf[..n]);
+                            ring.push(chunk);
                             ring.end()
                         };
                         session.updates.send_replace(end);
@@ -1446,5 +1478,18 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
     if ephemeral {
         remove_session(&session);
         session.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_startup_dsr;
+
+    #[test]
+    fn strips_conpty_startup_query() {
+        let out = take_startup_dsr(b"\x1b[?9001h\x1b[?1004h\x1b[6n").unwrap();
+        assert_eq!(out, b"\x1b[?9001h\x1b[?1004h");
+        assert_eq!(take_startup_dsr(b"a\x1b[6nb").unwrap(), b"ab");
+        assert!(take_startup_dsr(b"\x1b[?25h PS C:\\> ").is_none());
     }
 }
