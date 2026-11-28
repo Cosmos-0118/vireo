@@ -122,7 +122,7 @@ export const api = {
       body: JSON.stringify({ factor }),
     }),
   windowControl: (action: 'state' | 'minimize' | 'toggle_maximize' | 'close' | 'drag') =>
-    jsonFetch<{ native: boolean; maximized: boolean; platform?: string }>('/api/window/control', {
+    jsonFetch<{ native: boolean; maximized: boolean; fullscreen?: boolean; platform?: string }>('/api/window/control', {
       method: 'POST',
       body: JSON.stringify({ action }),
     }),

@@ -188,6 +188,8 @@ struct WindowControlReq {
 struct WindowControlRes {
     native: bool,
     maximized: bool,
+    /// macOS full screen hides the traffic lights, so the title bar drops their gutter.
+    fullscreen: bool,
     /// `std::env::consts::OS` ("macos", "windows", ...): macOS uses the native traffic lights.
     platform: &'static str,
 }
@@ -204,6 +206,7 @@ async fn window_control(
         return Json(WindowControlRes {
             native: false,
             maximized: false,
+            fullscreen: false,
             platform: std::env::consts::OS,
         });
     };
@@ -229,6 +232,7 @@ async fn window_control(
     Json(WindowControlRes {
         native: true,
         maximized: win.is_maximized().unwrap_or(false),
+        fullscreen: win.is_fullscreen().unwrap_or(false),
         platform: std::env::consts::OS,
     })
 }

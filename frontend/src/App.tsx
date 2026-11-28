@@ -273,10 +273,15 @@ export function App() {
 
   // Native window state for the custom title bar (null = running in a browser)
   // `mac`: macOS draws native traffic lights over the left of the title bar instead of our buttons.
-  const [nativeWindow, setNativeWindow] = useState<{ maximized: boolean; mac: boolean } | null>(() => {
+  // `fullscreen`: macOS hides those traffic lights in full screen, so their gutter goes too.
+  const [nativeWindow, setNativeWindow] = useState<
+    { maximized: boolean; mac: boolean; fullscreen: boolean } | null
+  >(() => {
     const w = getBootstrap()?.window;
     if (!w) return null;
-    return w.native ? { maximized: w.maximized, mac: w.platform === 'macos' } : null;
+    return w.native
+      ? { maximized: w.maximized, mac: w.platform === 'macos', fullscreen: !!w.fullscreen }
+      : null;
   });
   const windowAction = useCallback(
     (action: 'state' | 'minimize' | 'toggle_maximize' | 'close' | 'drag') => {
@@ -284,7 +289,11 @@ export function App() {
       api
         .windowControl(action)
         .then((res) =>
-          setNativeWindow(res.native ? { maximized: res.maximized, mac: res.platform === 'macos' } : null)
+          setNativeWindow(
+            res.native
+              ? { maximized: res.maximized, mac: res.platform === 'macos', fullscreen: !!res.fullscreen }
+              : null
+          )
         )
         .catch(() => {});
     },
@@ -2174,7 +2183,7 @@ export function App() {
         className="h-[38px] grid grid-cols-[1fr_auto_1fr] items-center gap-3 border-b border-[var(--divider)] bg-[var(--bg-activity)] shrink-0 select-none"
       >
         {/* Left: brand and workspace */}
-        <div className={`flex items-center gap-1 min-w-0 ${nativeWindow?.mac ? 'pl-[84px]' : 'pl-3'}`}>
+        <div className={`flex items-center gap-1 min-w-0 ${nativeWindow?.mac && !nativeWindow.fullscreen ? 'pl-[84px]' : 'pl-3'}`}>
           <VireoLogo size={18} className="shrink-0 mr-1.5" />
 
           {editingWs ? (

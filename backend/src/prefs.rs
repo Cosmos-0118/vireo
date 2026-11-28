@@ -27,6 +27,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct BootstrapWindow {
     pub native: bool,
     pub maximized: bool,
+    pub fullscreen: bool,
     pub platform: &'static str,
 }
 
@@ -52,11 +53,13 @@ pub async fn build_bootstrap(state: &crate::state::AppState) -> BootstrapPayload
         Some(win) => BootstrapWindow {
             native: true,
             maximized: win.is_maximized().unwrap_or(false),
+            fullscreen: win.is_fullscreen().unwrap_or(false),
             platform: std::env::consts::OS,
         },
         None => BootstrapWindow {
             native: false,
             maximized: false,
+            fullscreen: false,
             platform: std::env::consts::OS,
         },
     };

@@ -4,7 +4,7 @@
 
 export interface VireoBootstrap {
   workspace?: { path: string; name: string };
-  window?: { native: boolean; maximized: boolean; platform?: string };
+  window?: { native: boolean; maximized: boolean; fullscreen?: boolean; platform?: string };
   shell?: string;
 }
 
