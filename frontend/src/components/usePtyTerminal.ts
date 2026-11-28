@@ -29,6 +29,22 @@ const MIN_ROWS = 3;
 /** Output bytes the terminal must finish writing before we ACK them (server pauses at 512 KiB in flight). */
 const ACK_STEP = 128 * 1024;
 const MAX_RECONNECTS = 6;
+/**
+ * Wheel scroll animation. xterm.js only animates physical mouse wheels (its wheel classifier
+ * keeps trackpad/precision scrolling 1:1), so notched wheels glide instead of jumping 3 rows.
+ */
+const SMOOTH_SCROLL_MS = 110;
+/** WebGL context losses tolerated before settling on the (much slower to scroll) DOM renderer. */
+const MAX_WEBGL_RESTORES = 3;
+/**
+ * While the user is wheel/trackpad scrolling, output (a CLI agent's spinner and streamed text
+ * arrive as many tiny frames) is held and written in one batch, so parsing doesn't steal the
+ * frames the scroll needs. A gesture counts as active this long after its last wheel event...
+ */
+const SCROLL_IDLE_MS = 120;
+/** ...but held output is never delayed longer than this, nor allowed to grow past this. */
+const SCROLL_HOLD_MAX_MS = 160;
+const SCROLL_HOLD_MAX_BYTES = 256 * 1024;
 
 // ---------------------------------------------------------------------------
 // Engine selection (persisted). xterm.js + WebGL is the default; ghostty-web
@@ -146,6 +162,7 @@ function buildXterm(opts: PtyTerminalOptions, host: HTMLElement): Built {
     fontFamily: FONT_FAMILY,
     theme: opts.theme.terminal,
     scrollback: opts.scrollback,
+    smoothScrollDuration: SMOOTH_SCROLL_MS,
     allowProposedApi: true,
     ...(IS_WINDOWS ? { windowsPty: { backend: 'conpty' as const, buildNumber: 22621 } } : {}),
   });
@@ -234,6 +251,8 @@ export function usePtyTerminal(
       let webglAddon: { dispose: () => void } | null = null;
       let webglLoading = false;
       let webglBroken = built.engine !== 'xterm';
+      let webglLosses = 0;
+      let webglRestoreTimer = 0;
       const tryWebgl = () => {
         if (webglBroken || webglLoading || webglAddon || disposed || !wantWebgl()) return;
         webglLoading = true;
@@ -243,10 +262,22 @@ export function usePtyTerminal(
             webglLoading = false;
             if (disposed || !wantWebgl()) return;
             const addon = new WebglAddon();
+            // Context loss is usually transient (GPU process reset, sleep/wake, too many live
+            // contexts). Falling back to the DOM renderer for good made scrolling janky for the
+            // rest of the session, so re-attach a fresh context a few times first.
             addon.onContextLoss(() => {
               addon.dispose();
               if (webglAddon === addon) webglAddon = null;
-              webglBroken = true;
+              webglLosses += 1;
+              if (webglLosses > MAX_WEBGL_RESTORES) {
+                webglBroken = true;
+                return;
+              }
+              window.clearTimeout(webglRestoreTimer);
+              webglRestoreTimer = window.setTimeout(() => {
+                webglRestoreTimer = 0;
+                if (!disposed) sync();
+              }, 500 * webglLosses);
             });
             term.loadAddon(addon);
             webglAddon = addon;
@@ -437,9 +468,35 @@ export function usePtyTerminal(
       let replaying = true;
       const dataSub = term.onData((data) => {
         if (!disposed && !replaying && sock && sock.readyState === WebSocket.OPEN) {
+          flushHeld(); // typing ends the scroll hold: echo must not lag
           sock.send(JSON.stringify({ type: 'input', data }));
         }
       });
+
+      // Scroll-aware output batching (see SCROLL_IDLE_MS). Only for scrolling xterm's own
+      // scrollback: when the app gets the wheel (mouse reporting, or alt-screen arrow keys) its
+      // redraw is the scroll, so holding it back would make scrolling laggier, not smoother.
+      let lastWheel = -Infinity;
+      const onWheel = () => {
+        lastWheel = performance.now();
+      };
+      host.addEventListener('wheel', onWheel, { capture: true, passive: true });
+      const scrollingScrollback = () => {
+        if (built.engine !== 'xterm' || replaying) return false;
+        if (performance.now() - lastWheel >= SCROLL_IDLE_MS) return false;
+        return term.modes.mouseTrackingMode === 'none' && term.buffer.active.type === 'normal';
+      };
+      let held: Uint8Array[] = [];
+      let heldBytes = 0;
+      let holdSince = 0;
+      let holdTimer = 0;
+      let flushHeld: () => void = () => {};
+      const dropHeld = () => {
+        window.clearTimeout(holdTimer);
+        holdTimer = 0;
+        held = [];
+        heldBytes = 0;
+      };
 
       let attempt = 0;
       let reconnectTimer = 0;
@@ -476,12 +533,51 @@ export function usePtyTerminal(
         lastSent = ''; // always tell the (possibly pre-existing) shell our real size once
         replaying = true;
         hideForReplay();
+        dropHeld(); // belongs to the previous socket; the server replays the screen anyway
         let written = 0;
         let acked = 0;
         const sendAck = () => {
           if (s.readyState === WebSocket.OPEN && written > acked) {
             acked = written;
             s.send(JSON.stringify({ type: 'ack', bytes: written }));
+          }
+        };
+        const writeBytes = (bytes: Uint8Array) => {
+          if (syncWrites) {
+            term.write(bytes);
+            written += bytes.length;
+            if (written - acked >= ACK_STEP) sendAck();
+          } else {
+            term.write(bytes, () => {
+              written += bytes.length;
+              if (written - acked >= ACK_STEP) sendAck();
+            });
+          }
+        };
+        flushHeld = () => {
+          window.clearTimeout(holdTimer);
+          holdTimer = 0;
+          if (held.length === 0 || disposed || sock !== s) return dropHeld();
+          let merged = held[0];
+          if (held.length > 1) {
+            merged = new Uint8Array(heldBytes);
+            let off = 0;
+            for (const chunk of held) {
+              merged.set(chunk, off);
+              off += chunk.length;
+            }
+          }
+          held = [];
+          heldBytes = 0;
+          writeBytes(merged);
+        };
+        const onHoldTimer = () => {
+          holdTimer = 0;
+          const now = performance.now();
+          if (now - lastWheel < SCROLL_IDLE_MS && now - holdSince < SCROLL_HOLD_MAX_MS) {
+            holdTimer = window.setTimeout(onHoldTimer, 16);
+          } else {
+            flushHeld();
           }
         };
 
@@ -495,6 +591,7 @@ export function usePtyTerminal(
         s.onmessage = (ev) => {
           if (disposed) return;
           if (typeof ev.data === 'string') {
+            flushHeld(); // keep text frames ordered after any held output
             if (ev.data.startsWith('{"type":"ready"')) {
               if (syncWrites) {
                 replaying = false;
@@ -512,15 +609,16 @@ export function usePtyTerminal(
             return;
           }
           const bytes = new Uint8Array(ev.data as ArrayBuffer);
-          if (syncWrites) {
-            term.write(bytes);
-            written += bytes.length;
-            if (written - acked >= ACK_STEP) sendAck();
+          if (held.length > 0 || scrollingScrollback()) {
+            if (held.length === 0) {
+              holdSince = performance.now();
+              holdTimer = window.setTimeout(onHoldTimer, 16);
+            }
+            held.push(bytes);
+            heldBytes += bytes.length;
+            if (heldBytes >= SCROLL_HOLD_MAX_BYTES) flushHeld();
           } else {
-            term.write(bytes, () => {
-              written += bytes.length;
-              if (written - acked >= ACK_STEP) sendAck();
-            });
+            writeBytes(bytes);
           }
           // small bursts never reach ACK_STEP; flush them shortly so the server window reopens
           if (!ackTimer) {
@@ -532,6 +630,7 @@ export function usePtyTerminal(
         };
         s.onclose = (ev) => {
           if (disposed || sock !== s) return;
+          flushHeld();
           reveal();
           if (ev.code === 1000) {
             term.write('\r\n\x1b[90m' + exitMessage + '\x1b[0m\r\n');
@@ -552,6 +651,9 @@ export function usePtyTerminal(
 
       teardown = () => {
         window.clearTimeout(resizeTimer);
+        window.clearTimeout(webglRestoreTimer);
+        dropHeld();
+        host.removeEventListener('wheel', onWheel, true);
         cancelAnimationFrame(fitFrame);
         window.clearTimeout(revealTimer);
         host.style.visibility = '';

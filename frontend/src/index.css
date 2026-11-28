@@ -241,6 +241,8 @@ svg.lucide {
 /* xterm sizing */
 .xterm {
   height: 100%;
+  /* Keep terminal repaints (every scrolled frame) from invalidating layout/paint elsewhere. */
+  contain: layout paint;
 }
 
 /* xterm paints its viewport pure black; the grid rarely fills the host exactly, so that showed
