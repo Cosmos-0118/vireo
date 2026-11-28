@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
@@ -859,6 +859,151 @@ fn take_startup_dsr(chunk: &[u8]) -> Option<Vec<u8>> {
     Some(rest)
 }
 
+/// Terminal-generated mouse and focus reports are sent to the child before the client learns
+/// the app switched them off (the output is still in flight), and an app that already left
+/// mouse/focus mode reads them as typed text (`[<35;36;16M` appearing in a prompt). The reader
+/// tracks the app's reporting modes from its output so such stragglers can be dropped.
+#[derive(Default)]
+struct ReportModes {
+    /// Bits 0..=2: DECSET 1000/1002/1003 currently on. Bit 7: the app has toggled one at all.
+    mouse: AtomicU8,
+    /// Bit 0: DECSET 1004 on. Bit 7: the app has toggled it at all.
+    focus: AtomicU8,
+}
+
+const MODES_SEEN: u8 = 0x80;
+
+impl ReportModes {
+    fn apply(&self, param: u32, on: bool) {
+        let bit = match param {
+            1000 => 1,
+            1002 => 2,
+            1003 => 4,
+            1004 => {
+                self.focus
+                    .store(MODES_SEEN | u8::from(on), Ordering::Relaxed);
+                return;
+            }
+            _ => return,
+        };
+        let cur = self.mouse.load(Ordering::Relaxed) & 0x07;
+        let next = if on { cur | bit } else { cur & !bit };
+        self.mouse.store(MODES_SEEN | next, Ordering::Relaxed);
+    }
+
+    /// Only once the app has explicitly switched a mode off: when nothing was ever seen
+    /// (a console host that hides the sequences) every report passes through.
+    fn mouse_blocked(&self) -> bool {
+        self.mouse.load(Ordering::Relaxed) == MODES_SEEN
+    }
+
+    fn focus_blocked(&self) -> bool {
+        self.focus.load(Ordering::Relaxed) == MODES_SEEN
+    }
+}
+
+/// Follows `CSI ? Pm h/l` in the output stream, across chunk boundaries.
+#[derive(Default)]
+struct ModeScanner {
+    carry: Vec<u8>,
+}
+
+impl ModeScanner {
+    fn feed(&mut self, chunk: &[u8], modes: &ReportModes) {
+        let joined;
+        let buf: &[u8] = if self.carry.is_empty() {
+            chunk
+        } else {
+            joined = [self.carry.as_slice(), chunk].concat();
+            &joined
+        };
+        self.carry.clear();
+        let mut i = 0;
+        while i < buf.len() {
+            if buf[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            let rest = &buf[i + 1..];
+            let incomplete = match rest {
+                [] => true,
+                [b'[', tail @ ..] => match tail {
+                    [] => true,
+                    [b'?', params @ ..] => {
+                        match params
+                            .iter()
+                            .position(|b| !(b.is_ascii_digit() || *b == b';'))
+                        {
+                            Some(end) => {
+                                if matches!(params[end], b'h' | b'l') {
+                                    let on = params[end] == b'h';
+                                    for p in params[..end].split(|b| *b == b';') {
+                                        if let Some(n) = std::str::from_utf8(p)
+                                            .ok()
+                                            .and_then(|t| t.parse::<u32>().ok())
+                                        {
+                                            modes.apply(n, on);
+                                        }
+                                    }
+                                }
+                                false
+                            }
+                            None => params.len() < 32,
+                        }
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if incomplete {
+                self.carry.extend_from_slice(&buf[i..]);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Removes SGR mouse reports (`CSI < b;x;y M/m`) and focus reports (`CSI I`/`CSI O`) for the
+/// modes the app has switched off. Returns `None` when nothing needs removing.
+fn drop_stale_reports(data: &[u8], modes: &ReportModes) -> Option<Vec<u8>> {
+    let (no_mouse, no_focus) = (modes.mouse_blocked(), modes.focus_blocked());
+    if !(no_mouse || no_focus) || !data.contains(&0x1b) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    let mut dropped = false;
+    while i < data.len() {
+        if data[i] == 0x1b && data.get(i + 1) == Some(&b'[') {
+            match data.get(i + 2) {
+                Some(b'I' | b'O') if no_focus => {
+                    i += 3;
+                    dropped = true;
+                    continue;
+                }
+                Some(b'<') if no_mouse => {
+                    let body = &data[i + 3..];
+                    if let Some(end) = body
+                        .iter()
+                        .position(|b| !(b.is_ascii_digit() || *b == b';'))
+                    {
+                        if matches!(body[end], b'M' | b'm') {
+                            i += 3 + end + 1;
+                            dropped = true;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    dropped.then_some(out)
+}
+
 /// Set once app exit begins; no new shell is spawned after that.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -1095,6 +1240,7 @@ fn spawn_session(
     let master = pair.master;
 
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<PtyCmd>();
+    let report_modes = Arc::new(ReportModes::default());
     let (updates, _) = watch::channel(0u64);
     let session = Arc::new(PtySession {
         id: id.to_string(),
@@ -1114,8 +1260,10 @@ fn spawn_session(
     // client is too far behind, so a runaway `cat` cannot flood the browser.
     {
         let session = session.clone();
+        let report_modes = report_modes.clone();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 32 * 1024];
+            let mut scanner = ModeScanner::default();
             // Bytes still to scan for ConPTY's startup cursor query (see `take_startup_dsr`).
             let mut startup_scan = if cfg!(windows) { STARTUP_DSR_WINDOW } else { 0 };
             loop {
@@ -1138,6 +1286,7 @@ fn spawn_session(
                                 startup_scan = startup_scan.saturating_sub(n);
                             }
                         }
+                        scanner.feed(chunk, &report_modes);
                         let end = {
                             let mut ring = session.ring.lock().unwrap();
                             ring.push(chunk);
@@ -1176,6 +1325,10 @@ fn spawn_session(
         loop {
             match cmd_rx.recv() {
                 Ok(PtyCmd::Input(data)) => {
+                    let data = drop_stale_reports(&data, &report_modes).unwrap_or(data);
+                    if data.is_empty() {
+                        continue;
+                    }
                     if writer.write_all(&data).is_err() {
                         break;
                     }
@@ -1483,7 +1636,7 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::take_startup_dsr;
+    use super::{drop_stale_reports, take_startup_dsr, ModeScanner, ReportModes};
 
     #[test]
     fn strips_conpty_startup_query() {
@@ -1491,5 +1644,18 @@ mod tests {
         assert_eq!(out, b"\x1b[?9001h\x1b[?1004h");
         assert_eq!(take_startup_dsr(b"a\x1b[6nb").unwrap(), b"ab");
         assert!(take_startup_dsr(b"\x1b[?25h PS C:\\> ").is_none());
+    }
+
+    #[test]
+    fn drops_reports_after_app_disables_modes() {
+        let modes = ReportModes::default();
+        let mut sc = ModeScanner::default();
+        let report = b"a\x1b[<35;36;16M\x1b[Ob\x1b[A";
+        assert!(drop_stale_reports(report, &modes).is_none(), "unknown state passes through");
+        sc.feed(b"\x1b[?1003;1006h\x1b[?1004h", &modes);
+        assert!(drop_stale_reports(report, &modes).is_none());
+        sc.feed(b"x\x1b[?100", &modes);
+        sc.feed(b"3l\x1b[?1004l", &modes);
+        assert_eq!(drop_stale_reports(report, &modes).unwrap(), b"ab\x1b[A");
     }
 }
