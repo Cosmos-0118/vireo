@@ -412,6 +412,9 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
     return allFiles.filter((f) => f.path.toLowerCase().includes(q));
   }, [allFiles, changesFilter]);
 
+  const conflictFiles = useMemo(() => filteredFiles.filter((f) => f.conflicted), [filteredFiles]);
+  const conflictCount = useMemo(() => allFiles.filter((f) => f.conflicted).length, [allFiles]);
+  const [conflictsOpen, setConflictsOpen] = useState(true);
   const stagedFiles = useMemo(() => filteredFiles.filter((f) => f.staged), [filteredFiles]);
   const unstagedFiles = useMemo(
     () => filteredFiles.filter((f) => f.unstaged || f.untracked),
@@ -878,6 +881,101 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
     );
   };
 
+  /** Two-letter unmerged status (`UU`, `AA`, `UD`, ...) to a short label. */
+  const conflictLabel = (f: GitFileStatus) => {
+    switch (`${f.index_status}${f.worktree_status}`) {
+      case 'AA':
+        return 'Both added';
+      case 'DU':
+        return 'Deleted on Current, changed on Incoming';
+      case 'UD':
+        return 'Changed on Current, deleted on Incoming';
+      case 'AU':
+        return 'Added on Current';
+      case 'UA':
+        return 'Added on Incoming';
+      case 'DD':
+        return 'Deleted on both sides';
+      default:
+        return 'Changed on both sides';
+    }
+  };
+
+  const renderConflictRow = (f: GitFileStatus) => {
+    const fileName = f.path.split('/').pop() || f.path;
+    const dirPart = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
+    const isSelected = selectedPath === f.path;
+    const iconBtn =
+      'p-0.5 hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)] rounded cursor-pointer';
+    const resolve = (action: 'current' | 'incoming' | 'mark') =>
+      runAction(async () => {
+        const res = await api.gitResolveConflict(f.path, action);
+        if (!res.ok) throw new Error(res.stderr || 'Could not resolve');
+        onToast(
+          action === 'mark'
+            ? `Marked ${fileName} resolved`
+            : `Resolved ${fileName} with ${action === 'current' ? 'Current' : 'Incoming'}`
+        );
+      });
+    return (
+      <div
+        key={`c-${f.path}`}
+        onClick={() => onOpenDiff(f.path)}
+        title={`${f.path}\n${conflictLabel(f)}. Click to resolve.`}
+        className={`group relative flex items-center justify-between pl-[10px] pr-2 py-[5px] text-[12.5px] cursor-pointer gap-1.5 transition-colors ${
+          isSelected ? 'bg-[var(--bg-active)] font-medium' : 'hover:bg-[var(--bg-hover)]'
+        }`}
+      >
+        {isSelected && <span className="absolute left-0 top-0.5 bottom-0.5 w-[2.5px] bg-[var(--accent)] rounded-r" />}
+        <div className="min-w-0 flex-1 flex items-center gap-1.5">
+          <FileIcon path={f.path} size={14} />
+          <span className="truncate text-amber-300">{fileName}</span>
+          {dirPart && <span className="truncate text-[11px] text-[var(--text-dim)]">{dirPart}</span>}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <div className="hidden group-hover:flex items-center gap-0.5">
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                void resolve('current');
+              }}
+              className={`${iconBtn} text-[10px] font-semibold px-1 text-sky-300`}
+              title="Accept Current for the whole file and stage it"
+            >
+              Cur
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                void resolve('incoming');
+              }}
+              className={`${iconBtn} text-[10px] font-semibold px-1 text-violet-300`}
+              title="Accept Incoming for the whole file and stage it"
+            >
+              Inc
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                void resolve('mark');
+              }}
+              className={`${iconBtn} text-[var(--added-fg)]`}
+              title="Mark Resolved (stage as it is on disk; refused while conflict markers remain)"
+            >
+              <Check size={12.5} />
+            </button>
+          </div>
+          <span
+            className="font-mono text-[11px] font-bold w-4 text-center shrink-0 text-amber-400"
+            title={conflictLabel(f)}
+          >
+            !
+          </span>
+        </div>
+      </div>
+    );
+  };
+
   const renderFileTree = (
     nodes: Array<FileTreeNode<GitFileStatus>>,
     isStagedSection: boolean,
@@ -1123,9 +1221,30 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
                 <AlertTriangle size={13} className="shrink-0" />
                 <span>{gitStatus.state} in progress</span>
               </div>
+              {conflictCount > 0 ? (
+                <div className="flex items-center gap-1.5 text-[11.5px] text-amber-200">
+                  <span className="flex-1">
+                    {plural(conflictCount, 'file')} with conflicts. Resolve them to continue.
+                  </span>
+                  <button
+                    onClick={() => {
+                      const first = allFiles.find((f) => f.conflicted);
+                      if (first) onOpenDiff(first.path);
+                    }}
+                    className="px-1.5 py-0.5 text-[11px] font-medium rounded border border-amber-500/50 text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+                  >
+                    Resolve
+                  </button>
+                </div>
+              ) : (
+                <div className="text-[11.5px] text-amber-200">
+                  No conflicts left. Continue to finish the {gitStatus.state}.
+                </div>
+              )}
               <div className="flex gap-1.5">
                 <button
-                  disabled={busy}
+                  disabled={busy || conflictCount > 0}
+                  title={conflictCount > 0 ? `Resolve ${plural(conflictCount, 'conflicted file')} first` : undefined}
                   onClick={() =>
                     runAction(async () => {
                       const res = await api.gitOperation(gitStatus.state!, 'continue');
@@ -1133,7 +1252,7 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
                       onToast(`Continued ${gitStatus.state}`);
                     })
                   }
-                  className="flex-1 py-1 text-[11px] font-medium rounded bg-amber-500 text-black hover:opacity-90 cursor-pointer"
+                  className="flex-1 py-1 text-[11px] font-medium rounded bg-amber-500 text-black hover:opacity-90 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   Continue
                 </button>
@@ -1477,6 +1596,25 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
                   <div className="flex-1 overflow-y-auto py-1">
                     {totalChanged === 0 ? null : (
                       <>
+                        {/* Merge Conflicts Sub-section */}
+                        {conflictFiles.length > 0 && (
+                          <div className="mb-1">
+                            <div
+                              onClick={() => setConflictsOpen((v) => !v)}
+                              className="group flex items-center justify-between px-2 py-1 text-[11px] font-semibold text-amber-400 hover:bg-[var(--bg-hover)]/50 cursor-pointer"
+                            >
+                              <div className="flex items-center gap-1">
+                                {conflictsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                <span>Merge Conflicts</span>
+                                <span className="px-1.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] tabular-nums">
+                                  {conflictFiles.length}
+                                </span>
+                              </div>
+                            </div>
+                            {conflictsOpen && conflictFiles.map(renderConflictRow)}
+                          </div>
+                        )}
+
                         {/* Staged Changes Sub-section */}
                         {stagedFiles.length > 0 && (
                           <div className="mb-1">

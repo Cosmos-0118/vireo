@@ -6,6 +6,7 @@ mod askpass;
 mod checkpoint;
 mod cli_agent;
 mod code_intel;
+mod conflicts;
 mod files;
 mod git;
 mod jobobject;
@@ -389,6 +390,9 @@ fn build_router(
         .route("/api/git/tag", post(git::create_tag))
         .route("/api/git/stash", post(git::git_stash))
         .route("/api/git/operation", post(git::git_operation))
+        .route("/api/git/conflicts", get(conflicts::list_conflicts))
+        .route("/api/git/conflict", get(conflicts::get_conflict))
+        .route("/api/git/conflict/resolve", post(conflicts::resolve_conflict))
         .route("/api/git/apply-patch", post(git::apply_patch))
         .route("/api/git/open-external", post(git::open_external))
         .route("/api/git/checkpoint", post(checkpoint::create_checkpoint))

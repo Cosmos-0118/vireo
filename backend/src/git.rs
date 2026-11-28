@@ -196,7 +196,7 @@ fn stash_stamp(dirs: &GitDirs) -> Option<String> {
     Some(hex_prefix8(&h.finalize()))
 }
 
-fn detect_git_state(dirs: &GitDirs) -> Option<String> {
+pub(crate) fn detect_git_state(dirs: &GitDirs) -> Option<String> {
     if dirs.git_dir.join("CHERRY_PICK_HEAD").exists() {
         Some("cherry-pick".to_string())
     } else if dirs.git_dir.join("MERGE_HEAD").exists() {
@@ -491,6 +491,8 @@ pub struct GitFileStatus {
     pub untracked: bool,
     pub additions: usize,
     pub deletions: usize,
+    /// Unmerged path (merge/rebase/cherry-pick/stash conflict); not listed as staged or unstaged.
+    pub conflicted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -882,7 +884,7 @@ fn git_command(ws: &Path, args: &[&str]) -> Result<tokio::process::Command, Stri
     Ok(cmd)
 }
 
-async fn run_git(ws: &Path, args: &[&str]) -> Result<(bool, String, String), String> {
+pub(crate) async fn run_git(ws: &Path, args: &[&str]) -> Result<(bool, String, String), String> {
     let output = git_command(ws, args)?
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -893,7 +895,7 @@ async fn run_git(ws: &Path, args: &[&str]) -> Result<(bool, String, String), Str
     Ok((output.status.success(), stdout, stderr))
 }
 
-async fn run_git_bytes(ws: &Path, args: &[&str]) -> Result<(bool, Vec<u8>, String), String> {
+pub(crate) async fn run_git_bytes(ws: &Path, args: &[&str]) -> Result<(bool, Vec<u8>, String), String> {
     let output = git_command(ws, args)?
         .output()
         .await
@@ -930,7 +932,7 @@ async fn run_git_with_stdin(
     Ok((output.status.success(), stdout, stderr))
 }
 
-fn is_binary_bytes(bytes: &[u8]) -> bool {
+pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
     bytes.iter().take(4096).any(|&b| b == 0)
 }
 
@@ -1166,6 +1168,8 @@ struct StatusV2 {
     behind: usize,
     /// (index_status, worktree_status, path) with ' ' for "unchanged".
     entries: Vec<(char, char, String)>,
+    /// Paths reported as unmerged (`u` records).
+    conflicted: std::collections::HashSet<String>,
 }
 
 /// Parse `git status --porcelain=v2 --branch -z -uall` output.
@@ -1223,6 +1227,7 @@ fn parse_status_v2(bytes: &[u8]) -> StatusV2 {
                 let f: Vec<&str> = tok.splitn(11, ' ').collect();
                 if f.len() == 11 {
                     let (x, y) = xy(f[1]);
+                    out.conflicted.insert(f[10].to_string());
                     out.entries.push((x, y, f[10].to_string()));
                 }
             }
@@ -1506,8 +1511,9 @@ async fn compute_status(
     for (x, y, path) in parsed.entries {
         let raw_path = path.replace('\\', "/");
         let untracked = x == '?' && y == '?';
-        let staged = !untracked && x != ' ';
-        let unstaged = !untracked && y != ' ';
+        let conflicted = parsed.conflicted.contains(&path);
+        let staged = !untracked && !conflicted && x != ' ';
+        let unstaged = !untracked && !conflicted && y != ' ';
         let (mut adds, dels) = stats.get(&raw_path).copied().unwrap_or((0, 0));
         if untracked {
             adds = untracked_lines.get(&path).copied().unwrap_or(0);
@@ -1523,6 +1529,7 @@ async fn compute_status(
             untracked,
             additions: adds,
             deletions: dels,
+            conflicted,
         });
     }
 
@@ -2758,9 +2765,18 @@ pub async fn git_operation(
             ))
         }
     };
-    let (ok, stdout, stderr) = run_git(&ws, &[cmd, flag])
+    // `--continue` commits; with no terminal an editor would hang or fail, so keep the
+    // prepared message (git skips launching an editor named ":").
+    let output = git_command(&ws, &[cmd, flag])
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", ":")
+        .output()
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to run git: {e}")))?;
+    let ok = output.status.success();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     state.notify_fs_changed(vec![format!("git:{}:{}", cmd, req.action)]);
     Ok(Json(CommandRes { ok, stdout, stderr }))
 }

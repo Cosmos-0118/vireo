@@ -15,6 +15,9 @@ import type {
   SteerMode,
   SteerRes,
   CommandRes,
+  ConflictAction,
+  ConflictDetail,
+  ConflictsRes,
   CommitDetailRes,
   CommitFileChange,
   CommitLogRes,
@@ -391,6 +394,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ kind, action }),
     }),
+  gitConflicts: () => jsonFetch<ConflictsRes>('/api/git/conflicts'),
+  gitConflict: (path: string) =>
+    jsonFetch<ConflictDetail>(`/api/git/conflict?path=${encodeURIComponent(path)}`),
+  /** Resolve a conflicted path: `save`/`mark` take `content`; `restart` takes a marker `style`. */
+  gitResolveConflict: (
+    path: string,
+    action: ConflictAction,
+    opts?: { content?: string; style?: 'merge' | 'diff3' | 'zdiff3'; force?: boolean }
+  ) =>
+    jsonFetch<CommandRes>('/api/git/conflict/resolve', {
+      method: 'POST',
+      body: JSON.stringify({ path, action, ...opts }),
+    }),
   gitApplyPatch: (patch: string, cached = false, reverse = false) =>
     jsonFetch<CommandRes>('/api/git/apply-patch', {
       method: 'POST',
@@ -546,6 +562,7 @@ const GIT_WRITE_OPS = [
   'gitMerge',
   'gitStash',
   'gitOperation',
+  'gitResolveConflict',
   'gitApplyPatch',
 ] as const satisfies ReadonlyArray<keyof typeof api>;
 for (const name of GIT_WRITE_OPS) {

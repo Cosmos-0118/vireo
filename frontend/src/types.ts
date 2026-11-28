@@ -122,7 +122,59 @@ export interface GitFileStatus {
   untracked: boolean;
   additions: number;
   deletions: number;
+  /** Unmerged path; such files are listed under Merge Conflicts, not staged/unstaged. */
+  conflicted?: boolean;
 }
+
+export type ConflictKind =
+  | 'both_modified'
+  | 'both_added'
+  | 'deleted_by_us'
+  | 'deleted_by_them'
+  | 'added_by_us'
+  | 'added_by_them'
+  | 'both_deleted'
+  | 'none';
+
+export interface ConflictSide {
+  label: string;
+  detail: string;
+  role: string;
+}
+
+export interface ConflictContext {
+  state: GitStatusRes['state'];
+  /** Index stage 2 (git's "ours"). During a rebase this is the upstream, not your commit. */
+  current: ConflictSide;
+  /** Index stage 3 (git's "theirs"). During a rebase this is your commit being replayed. */
+  incoming: ConflictSide;
+  step: [number, number] | null;
+}
+
+export interface ConflictFile {
+  path: string;
+  kind: ConflictKind;
+  markers: number;
+  binary: boolean;
+}
+
+export interface ConflictsRes {
+  context: ConflictContext;
+  files: ConflictFile[];
+}
+
+export interface ConflictDetail {
+  path: string;
+  kind: ConflictKind;
+  binary: boolean;
+  working: string | null;
+  base: string | null;
+  current: string | null;
+  incoming: string | null;
+  context: ConflictContext;
+}
+
+export type ConflictAction = 'save' | 'mark' | 'current' | 'incoming' | 'delete' | 'restart';
 
 export interface GitStatusRes {
   is_repo: boolean;
@@ -251,7 +303,7 @@ export interface CommandRes {
 export interface OpenTab {
   id: string;
   path: string;
-  mode: 'diff' | 'code' | 'commit-diff' | 'compare-diff' | 'graph' | 'settings' | 'shortcuts' | 'release';
+  mode: 'diff' | 'code' | 'commit-diff' | 'compare-diff' | 'graph' | 'settings' | 'shortcuts' | 'release' | 'merge';
   staged?: boolean;
   line?: number;
   col?: number;

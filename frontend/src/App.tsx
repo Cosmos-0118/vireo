@@ -33,6 +33,7 @@ import {
   Upload,
   X,
   FileCode,
+  GitMerge,
 } from 'lucide-react';
 import { diffLines } from 'diff';
 import { AgentSettingsProvider } from './agentSettings';
@@ -103,6 +104,9 @@ const ShortcutsPage = lazy(() =>
 );
 const ReleasePage = lazy(() =>
   import('./components/release/ReleasePage').then((m) => ({ default: m.ReleasePage }))
+);
+const MergeEditor = lazy(() =>
+  import('./components/MergeEditor').then((m) => ({ default: m.MergeEditor }))
 );
 const CommitGraphView = lazy(() =>
   import('./components/CommitGraphView').then((m) => ({ default: m.CommitGraphView }))
@@ -721,7 +725,8 @@ export function App() {
       activeTab.mode === 'graph' ||
       activeTab.mode === 'settings' ||
       activeTab.mode === 'shortcuts' ||
-      activeTab.mode === 'release'
+      activeTab.mode === 'release' ||
+      activeTab.mode === 'merge'
     ) {
       return;
     }
@@ -1118,12 +1123,14 @@ export function App() {
   }, [adjustZoom]);
 
   const openDiff = useCallback((path: string, staged = false) => {
+    // A conflicted file has no meaningful diff: open the merge editor for it instead.
+    const mode = gitStatusRef.current?.files.some((f) => f.path === path && f.conflicted) ? 'merge' : 'diff';
     setTabs((prev) => {
       const existing = prev.find((t) => t.id === path);
       if (existing) {
-        return prev.map((t) => (t.id === path ? { ...t, mode: 'diff', staged } : t));
+        return prev.map((t) => (t.id === path ? { ...t, mode, staged } : t));
       }
-      return [...prev, { id: path, path, mode: 'diff', staged }];
+      return [...prev, { id: path, path, mode, staged }];
     });
     setActiveTabId(path);
   }, []);
@@ -2409,7 +2416,11 @@ export function App() {
                   else setSidebarTab(t);
                 }}
                 gitStatus={gitStatus}
-                selectedPath={activeTab?.mode === 'diff' || activeTab?.mode === 'code' ? activeTab.path : null}
+                selectedPath={
+                  activeTab?.mode === 'diff' || activeTab?.mode === 'code' || activeTab?.mode === 'merge'
+                    ? activeTab.path
+                    : null
+                }
                 selectedTabId={activeTabId}
                 workspacePath={workspace.path}
                 onOpenDiff={openDiff}
@@ -2504,6 +2515,8 @@ export function App() {
                     ? `${baseName} (${tab.commitShortHash})`
                     : tab.mode === 'compare-diff'
                     ? `${baseName} (${tab.commitShortHash}↔WT)`
+                    : tab.mode === 'merge'
+                    ? `${baseName} (Merge)`
                     : baseName;
                 return (
                   <div
@@ -2542,6 +2555,8 @@ export function App() {
                       <Rocket size={14} className="text-[var(--accent)] shrink-0" />
                     ) : tab.mode === 'commit-diff' ? (
                       <GitCommitHorizontal size={14} className="text-[var(--accent)] shrink-0" />
+                    ) : tab.mode === 'merge' ? (
+                      <GitMerge size={14} className="text-amber-400 shrink-0" />
                     ) : tab.mode === 'diff' || tab.mode === 'compare-diff' ? (
                       <GitCompare size={14} className="text-[var(--modified-fg)] shrink-0" />
                     ) : (
@@ -2647,6 +2662,27 @@ export function App() {
                 }
               >
                 <ShortcutsPage />
+              </Suspense>
+            ) : activeTab.mode === 'merge' ? (
+              <Suspense
+                fallback={
+                  <div className="flex-1 flex items-center justify-center text-xs text-[var(--text-dim)]">
+                    Loading merge editor...
+                  </div>
+                }
+              >
+                <MergeEditor
+                  key={activeTab.path}
+                  path={activeTab.path}
+                  fsVersion={fsVersion}
+                  conflictedPaths={(gitStatus?.files ?? []).filter((f) => f.conflicted).map((f) => f.path)}
+                  onOpenMerge={(p) => openDiff(p)}
+                  onOpenFile={(p) => openFile(p)}
+                  onRefreshGit={refreshGit}
+                  onToast={showToast}
+                  onDone={(p) => closeTab(p)}
+                  markSelfWrite={markSelfWrite}
+                />
               </Suspense>
             ) : activeTab.mode === 'graph' ? (
               <Suspense
