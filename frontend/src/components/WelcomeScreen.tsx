@@ -18,16 +18,23 @@ const OFFSET_X = 2;
 const OFFSET_Y = 5;
 const CELL = 12;
 const GAP = 2;
-const FPS = 10;
 
+// Everything is phase-locked to one period so the loop is seamless: the
+// shimmer completes SHIMMER_CYCLES whole waves and every sparkle completes a
+// whole number of falls per LOOP_SECONDS.
+const LOOP_SECONDS = 6;
+const SHIMMER_CYCLES = 2;
+const TAU = Math.PI * 2;
+
+// x = column, phase = start offset within the loop (0..1), cycles = falls per loop.
 const SPARKLES = [
-  { x: 3, y: 9, speed: 1.1 },
-  { x: 5, y: 4, speed: 0.8 },
-  { x: 7, y: 12, speed: 1.4 },
-  { x: 9, y: 7, speed: 0.9 },
-  { x: 11, y: 2, speed: 1.2 },
-  { x: 13, y: 10, speed: 0.7 },
-  { x: 1, y: 6, speed: 1.0 },
+  { x: 1, phase: 0.0, cycles: 1 },
+  { x: 3, phase: 0.62, cycles: 1 },
+  { x: 5, phase: 0.28, cycles: 1 },
+  { x: 7, phase: 0.81, cycles: 1 },
+  { x: 9, phase: 0.45, cycles: 1 },
+  { x: 11, phase: 0.12, cycles: 1 },
+  { x: 13, phase: 0.7, cycles: 1 },
 ];
 
 function PixelV() {
@@ -43,18 +50,24 @@ function PixelV() {
     const dpr = window.devicePixelRatio || 1;
     canvas.width = width * dpr;
     canvas.height = height * dpr;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const color =
       getComputedStyle(canvas).getPropertyValue('--accent').trim() || '#3b82f6';
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+    const size = CELL - GAP;
     const px = (x: number, y: number, alpha: number) => {
+      if (alpha <= 0) return;
       ctx.globalAlpha = alpha;
-      ctx.fillRect(x * CELL, y * CELL, CELL - GAP, CELL - GAP);
+      // Snap to device pixels so gliding squares stay crisp.
+      const sx = Math.round(x * CELL * dpr) / dpr;
+      const sy = Math.round(y * CELL * dpr) / dpr;
+      ctx.fillRect(sx, sy, size, size);
     };
 
-    const draw = (t: number) => {
+    // phase: 0..1 position within the loop.
+    const draw = (phase: number) => {
       ctx.clearRect(0, 0, width, height);
       ctx.fillStyle = color;
 
@@ -62,18 +75,21 @@ function PixelV() {
         for (let rx = 0; rx < row.length; rx++) {
           if (row[rx] !== '#') continue;
           // Diagonal shimmer sweeping across the V.
-          const wave = Math.sin((rx + ry) * 0.7 - t * 2.4);
+          const wave = Math.sin((rx + ry) * 0.7 - phase * TAU * SHIMMER_CYCLES);
           const alpha = reduced ? 0.9 : 0.55 + 0.45 * ((wave + 1) / 2);
           px(rx + OFFSET_X, ry + OFFSET_Y, alpha);
         }
       });
 
       if (!reduced) {
+        // Sparkles glide from just above the canvas down toward the V, fading
+        // in and out so the wrap-around is invisible.
+        const top = -1;
+        const span = OFFSET_Y - 1 - top;
         for (const s of SPARKLES) {
-          const travel = (s.y - t * s.speed) % OFFSET_Y;
-          const y = Math.floor(travel < 0 ? travel + OFFSET_Y : travel);
-          const fade = 1 - y / OFFSET_Y;
-          px(s.x, y, 0.15 + 0.5 * fade);
+          const u = (((phase * s.cycles + s.phase) % 1) + 1) % 1;
+          const envelope = Math.sin(Math.PI * u);
+          px(s.x, top + u * span, 0.6 * envelope * envelope);
         }
       }
       ctx.globalAlpha = 1;
@@ -85,13 +101,10 @@ function PixelV() {
     }
 
     let raf = 0;
-    let last = 0;
     const start = performance.now();
     const loop = (now: number) => {
+      draw((((now - start) / 1000) % LOOP_SECONDS) / LOOP_SECONDS);
       raf = requestAnimationFrame(loop);
-      if (now - last < 1000 / FPS) return;
-      last = now;
-      draw((now - start) / 1000);
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
