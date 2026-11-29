@@ -371,7 +371,7 @@ const VIEWER_EXTS: &[&str] = &[
     // documents / fonts
     "pdf", "ttf", "otf", "woff", "woff2",
     // ZIP containers
-    "zip", "jar", "war", "ear", "aar", "apk", "aab", "ipa", "xpi", "docx", "xlsx", "pptx", "odt",
+    "zip", "jar", "war", "ear", "aar", "apk", "aab", "ipa", "xpi", "docx", "xlsx", "xlsm", "xltx", "xltm", "pptx", "odt",
     "ods", "odp", "epub", "nupkg", "vsix", "whl", "appx", "msix", "kmz", "3mf",
 ];
 

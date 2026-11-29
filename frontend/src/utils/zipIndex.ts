@@ -1,4 +1,4 @@
-/** Lists a ZIP-family archive by reading only its central directory (end of file) via HTTP Range. */
+/** Reads ZIP-family archives over HTTP Range: the central directory (end of file) and single entries. */
 import { formatBytes } from './media';
 
 export interface ZipEntry {
@@ -7,6 +7,8 @@ export interface ZipEntry {
   csize: number;
   method: number;
   dir: boolean;
+  /** Absolute offset of the entry's local header. */
+  offset: number;
 }
 
 const MAX_CD = 64 * 1024 * 1024;
@@ -50,11 +52,15 @@ export async function listZip(url: string, size: number, signal: AbortSignal) {
   if (cdSize > MAX_CD) throw new Error(`Central directory too large (${formatBytes(cdSize)})`);
   if (!cdSize) return { entries: [] as ZipEntry[], count, truncated: false };
   // Self-extracting / prefixed archives store offsets relative to the ZIP data, not the file.
+  const stated = cdOff;
   if (cdOff + cdSize > size) cdOff = recordAt - cdSize;
   let cd = await readRange(url, cdOff, cdOff + cdSize - 1, signal);
   if (cd.getUint32(0, true) !== 0x02014b50 && recordAt - cdSize !== cdOff) {
-    cd = await readRange(url, recordAt - cdSize, recordAt - 1, signal);
+    cdOff = recordAt - cdSize;
+    cd = await readRange(url, cdOff, recordAt - 1, signal);
   }
+  // Local header offsets share the same prefix shift as the directory.
+  const shift = cdOff - stated;
   const dec = new TextDecoder();
   const entries: ZipEntry[] = [];
   let p = 0;
@@ -66,27 +72,44 @@ export async function listZip(url: string, size: number, signal: AbortSignal) {
     const x = cd.getUint16(p + 30, true);
     const c = cd.getUint16(p + 32, true);
     const name = dec.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, Math.min(n, cd.byteLength - p - 46)));
-    if (usize === 0xffffffff || csize === 0xffffffff) {
-      // ZIP64 extended info (id 1): uncompressed then compressed size, each only when saturated.
+    let offset = cd.getUint32(p + 42, true);
+    if (usize === 0xffffffff || csize === 0xffffffff || offset === 0xffffffff) {
+      // ZIP64 extended info (id 1): uncompressed size, compressed size, offset, each only when saturated.
       for (let q = p + 46 + n, end = Math.min(q + x, cd.byteLength); q + 4 <= end; ) {
         const id = cd.getUint16(q, true);
         const len = cd.getUint16(q + 2, true);
         if (id === 1) {
           let r = q + 4;
-          if (usize === 0xffffffff && r + 8 <= end) {
-            usize = Number(cd.getBigUint64(r, true));
+          const take = () => {
+            const v = r + 8 <= end ? Number(cd.getBigUint64(r, true)) : 0;
             r += 8;
-          }
-          if (csize === 0xffffffff && r + 8 <= end) csize = Number(cd.getBigUint64(r, true));
+            return v;
+          };
+          if (usize === 0xffffffff) usize = take();
+          if (csize === 0xffffffff) csize = take();
+          if (offset === 0xffffffff) offset = take();
           break;
         }
         q += 4 + len;
       }
     }
-    entries.push({ name, size: usize, csize, method, dir: name.endsWith('/') });
+    entries.push({ name, size: usize, csize, method, dir: name.endsWith('/'), offset: offset + shift });
     p += 46 + n + x + c;
   }
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return { entries, count, truncated: entries.length < count };
 }
 
+
+/** Decompressed bytes of one entry, streamed (Stored or Deflate via the native `DecompressionStream`). */
+export async function openEntry(url: string, e: ZipEntry, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+  const h = await readRange(url, e.offset, e.offset + 29, signal);
+  if (h.getUint32(0, true) !== 0x04034b50) throw new Error(`Corrupt archive entry: ${e.name}`);
+  if (!e.csize) return new Blob([]).stream();
+  const start = e.offset + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+  const r = await fetch(url, { headers: { Range: `bytes=${start}-${start + e.csize - 1}` }, signal });
+  if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} reading ${e.name}`);
+  if (e.method === 0) return r.body;
+  if (e.method === 8) return r.body.pipeThrough(new DecompressionStream('deflate-raw'));
+  throw new Error(`Unsupported compression (${ZIP_METHODS[e.method] ?? e.method}) in ${e.name}`);
+}

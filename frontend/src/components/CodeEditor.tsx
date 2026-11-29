@@ -61,9 +61,11 @@ import {
 const MarkdownMessage = React.lazy(() => import('./MarkdownView').then((m) => ({ default: m.MarkdownMessage })));
 // SVG preview shares the image viewer chunk (zoom / pan / checkerboard).
 const ImageViewer = React.lazy(() => import('./FileViewer').then((m) => ({ default: m.ImageViewer })));
+// CSV / TSV preview reuses the spreadsheet grid (parsed in a worker).
+const CsvPreview = React.lazy(() => import('./SheetViewer').then((m) => ({ default: m.CsvPreview })));
 import type { LiteTheme } from '../themes';
 import { clearEditorStatus, publishEditorStatus } from '../editorStatus';
-import { isSvgPath } from '../utils/media';
+import { isCsvPath, isSvgPath } from '../utils/media';
 
 interface CodeEditorProps {
   path: string;
@@ -582,7 +584,8 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   }, [liveAt]);
   const isMarkdown = isMarkdownPath(path);
   const isSvg = isSvgPath(path);
-  const hasPreview = isMarkdown || isSvg;
+  const isCsv = isCsvPath(path);
+  const hasPreview = isMarkdown || isSvg || isCsv;
   // Markdown / SVG open rendered, except for a jump-to-line or unreviewed agent edits (the preview
   // would hide the inline review and its Keep / Undo buttons).
   const initialMode = (): 'source' | 'preview' =>
@@ -1154,6 +1157,13 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
               <MarkdownMessage content={previewText} theme={theme} variant="document" filePath={path} />
             </Suspense>
           </div>
+        </div>
+      )}
+      {isCsv && mode === 'preview' && (
+        <div className="flex-1 min-h-0 flex flex-col bg-[var(--bg-base)]">
+          <Suspense fallback={null}>
+            <CsvPreview text={previewText} path={path} />
+          </Suspense>
         </div>
       )}
       {isSvg && mode === 'preview' && (

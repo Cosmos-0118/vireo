@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { Binary, ExternalLink, FolderSearch, Scan, ZoomIn, ZoomOut } from 'lucide-react';
 import { api } from '../api';
 import { formatBytes, rawUrl, type MediaKind } from '../utils/media';
 import { listZip, ZIP_METHODS, type ZipEntry } from '../utils/zipIndex';
+
+// Spreadsheets bring a worker + grid; fetched only when a workbook opens.
+const SheetViewer = lazy(() => import('./SheetViewer'));
 
 /*
  * Viewers for files the text editor can't show. Everything is native: the webview decodes images,
@@ -666,6 +669,7 @@ const KIND_LABEL: Record<MediaKind, string> = {
   pdf: 'PDF document',
   font: 'Font',
   archive: 'Archive',
+  sheet: 'Workbook',
 };
 
 export default function FileViewer({
@@ -695,7 +699,7 @@ export default function FileViewer({
     api.osOpen(path, mode).catch((e: unknown) => onToast?.(e instanceof Error ? e.message : 'Failed to open', true));
 
   const label = failed
-    ? `Can't read this ${kind === 'pdf' ? 'PDF' : kind} here`
+    ? `Can't read this ${kind === 'pdf' ? 'PDF' : kind === 'sheet' ? 'workbook' : kind} here`
     : showHex
     ? sniffed ?? 'Binary file'
     : info ?? KIND_LABEL[kind!];
@@ -742,6 +746,10 @@ export default function FileViewer({
         <iframe src={src} title={path} className="flex-1 min-h-0 w-full border-0 bg-[var(--bg-base)]" />
       ) : kind === 'font' ? (
         <FontViewer src={src} onError={fail} />
+      ) : kind === 'sheet' ? (
+        <Suspense fallback={<div className="flex-1" />}>
+          <SheetViewer path={path} size={size} version={version} onInfo={setInfo} />
+        </Suspense>
       ) : kind === 'archive' ? (
         <ArchiveViewer path={path} size={size} version={version} onInfo={setInfo} onError={fail} />
       ) : (
