@@ -286,8 +286,10 @@ struct ClaudeFile {
     /// Messages with an id; streamed turns log the same id repeatedly and the last one wins.
     by_id: HashMap<String, Msg>,
     anon: Vec<Msg>,
-    /// Latest main-thread (ctx tokens, model).
-    last_ctx: Option<(u64, String)>,
+    /// Latest main-thread (timestamp, ctx tokens, model).
+    last_ctx: Option<(u64, u64, String)>,
+    /// Largest main-thread context seen; above 200k proves a 1M window.
+    max_ctx: u64,
 }
 
 /// What one Codex rollout has contributed so far.
@@ -414,7 +416,8 @@ fn claude_line(st: &mut ClaudeFile, line: &[u8]) {
         None => st.anon.push(m),
     }
     if v.is_sidechain != Some(true) {
-        st.last_ctx = Some((ctx, model.to_string()));
+        st.max_ctx = st.max_ctx.max(ctx);
+        st.last_ctx = Some((ts, ctx, model.to_string()));
     }
 }
 
@@ -500,6 +503,33 @@ fn codex_line(st: &mut CodexFile, line: &[u8]) {
         st.limits = Some((r.primary.map(Into::into), r.secondary.map(Into::into)));
     }
 }
+/// The `model` Claude Code is configured with (`opus[1m]`, ...): project local, project, then user
+/// settings. Transcripts log the bare model id, so the 1M variant is only visible here.
+fn configured_model(root: &Path, ws: &Path) -> String {
+    let mut files = vec![
+        ws.join(".claude").join("settings.local.json"),
+        ws.join(".claude").join("settings.json"),
+    ];
+    if let Some(cfg) = root.parent() {
+        files.push(cfg.join("settings.json"));
+    }
+    files
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .filter_map(|b| serde_json::from_slice::<Value>(&b).ok())
+        .find_map(|v| v.get("model").and_then(Value::as_str).map(str::to_lowercase))
+        .unwrap_or_default()
+}
+
+/// Context window of the latest conversation. A logged `[1m]` id, a context already past 200k, or
+/// a configured `[1m]` model of the same family prove 1M; otherwise it is the standard 200k.
+fn ctx_window_for(model: &str, configured: &str, max_ctx: u64) -> u64 {
+    let model = model.to_lowercase();
+    let family = ["opus", "sonnet", "haiku", "fable"].into_iter().find(|f| model.contains(f));
+    let configured_1m = configured.contains("[1m]") && family.is_none_or(|f| configured.contains(f));
+    if model.contains("[1m]") || configured_1m || max_ctx > 200_000 { 1_000_000 } else { 200_000 }
+}
+
 fn claude_usage(root: &Path, ws: &Path, now: u64) -> Option<ClaudeUsage> {
     if !root.is_dir() {
         return None;
@@ -507,7 +537,8 @@ fn claude_usage(root: &Path, ws: &Path, now: u64) -> Option<ClaudeUsage> {
     let mine = claude_dir_name(ws).to_lowercase();
     // One entry per distinct assistant message.
     let mut msgs: Vec<Msg> = Vec::new();
-    let mut latest_ctx: Option<(u64, u64, String)> = None; // (mtime, ctx tokens, model)
+    let mut latest_ctx: Option<(u64, u64, String)> = None; // (last message time, ctx tokens, model)
+    let mut max_ctx = 0u64;
     let Ok(projects) = std::fs::read_dir(root) else { return None };
     let mut guard = lock_files(&CLAUDE_FILES);
     let cache = guard.get_or_insert_with(HashMap::new);
@@ -521,9 +552,12 @@ fn claude_usage(root: &Path, ws: &Path, now: u64) -> Option<ClaudeUsage> {
             msgs.extend(st.by_id.values().map(tag));
             msgs.extend(st.anon.iter().map(tag));
             if is_mine {
-                if let Some((ctx, model)) = &st.last_ctx {
-                    if latest_ctx.as_ref().is_none_or(|(m, _, _)| mtime > *m) {
-                        latest_ctx = Some((mtime, *ctx, model.clone()));
+                max_ctx = max_ctx.max(st.max_ctx);
+                if let Some((ts, ctx, model)) = &st.last_ctx {
+                    // The message's own time, not the file's mtime: other log lines bump that.
+                    let at = if *ts > 0 { *ts } else { mtime };
+                    if latest_ctx.as_ref().is_none_or(|(m, _, _)| at > *m) {
+                        latest_ctx = Some((at, *ctx, model.clone()));
                     }
                 }
             }
@@ -552,7 +586,7 @@ fn claude_usage(root: &Path, ws: &Path, now: u64) -> Option<ClaudeUsage> {
     let (input, cached) = today().fold((0u64, 0u64), |(i, c), m| (i + m.input, c + m.cache_read));
     let cache_hit = if input > 0 { cached as f64 / input as f64 } else { 0.0 };
     let (ctx_updated_at, ctx_tokens, model) = latest_ctx.unwrap_or_default();
-    let ctx_window = if model.contains("[1m]") || ctx_tokens > 200_000 { 1_000_000 } else { 200_000 };
+    let ctx_window = ctx_window_for(&model, &configured_model(root, ws), max_ctx.max(ctx_tokens));
     Some(ClaudeUsage {
         block_tokens: if active { block_tokens } else { 0 },
         block_resets_at: if active { block_start + BLOCK_SECS } else { 0 },
@@ -669,6 +703,15 @@ mod tests {
         assert_eq!(q.seven_day_opus, None);
         assert_eq!(q.seven_day_sonnet.map(|w| w.used_percent), Some(24.0));
         assert!(parse_quota(&serde_json::json!({ "error": "x" })).is_none());
+    }
+
+    #[test]
+    fn detects_context_window() {
+        assert_eq!(ctx_window_for("claude-opus-5-5", "", 169_000), 200_000);
+        assert_eq!(ctx_window_for("claude-opus-5-5", "opus[1m]", 169_000), 1_000_000);
+        assert_eq!(ctx_window_for("claude-opus-5-5", "sonnet[1m]", 169_000), 200_000);
+        assert_eq!(ctx_window_for("claude-opus-5-5[1m]", "", 10), 1_000_000);
+        assert_eq!(ctx_window_for("claude-opus-5-5", "", 250_000), 1_000_000);
     }
 
     #[test]

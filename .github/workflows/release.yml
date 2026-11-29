@@ -33,6 +33,8 @@ jobs:
       attestations: write # stores the attestation on the repository
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
+      # Must match release-cache.yml so the restored dev-profile artifacts are reusable.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,6 +71,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: backend
+          # Tag runs can only restore caches written on the default branch, never a previous tag's.
+          # release-cache.yml warms this key on main (dev + release profile dependencies), so a
+          # release only compiles the Vireo crate itself. Saving here would be ~40s of wasted work.
+          shared-key: backend-release
+          save-if: false
 
       - name: Run unit tests
         run: cargo test --manifest-path backend/Cargo.toml --locked

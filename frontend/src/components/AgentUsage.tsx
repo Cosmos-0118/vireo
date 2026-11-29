@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, type AgentUsageRes, type QuotaWindow, type RateWindow } from '../api';
 
-const POLL_MS = 30_000;
+const POLL_MS = 15_000;
 const FIVE_HOURS = 5 * 3600;
 const SEVEN_DAYS = 7 * 86400;
 /** The weekly meter joins the inline chip once it is this full (it always shows in the card). */
@@ -67,6 +67,11 @@ export function modelLabel(model: string): string {
   return model.replace(/\[1m\]$/i, '');
 }
 
+/** Context fill, clamped to 0..100 (a window that is unknown or already exceeded never overflows). */
+function ctxPercent(tokens: number, window: number): number {
+  return window > 0 ? Math.min(100, Math.max(0, (tokens / window) * 100)) : 0;
+}
+
 /** Green -> amber -> red as a budget fills up. */
 function level(pct: number): string {
   if (pct >= 90) return 'var(--danger)';
@@ -116,7 +121,7 @@ const Popover: React.FC<{
   useLayoutEffect(() => {
     const place = () => {
       const r = anchor.getBoundingClientRect();
-      const w = ref.current?.offsetWidth ?? 320;
+      const w = ref.current?.offsetWidth ?? 400;
       const margin = 8;
       // Right-align with the chip, but never past either viewport edge.
       const right = Math.min(Math.max(margin, window.innerWidth - r.right), window.innerWidth - w - margin);
@@ -149,7 +154,7 @@ const Popover: React.FC<{
       ref={ref}
       role="dialog"
       style={{ position: 'fixed', right: pos?.right ?? 8, bottom: pos?.bottom ?? 32, visibility: pos ? 'visible' : 'hidden' }}
-      className="usage-card-in z-[70] w-[320px] max-w-[calc(100vw-16px)] rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-[0_16px_40px_-12px_rgba(0,0,0,0.55),0_2px_8px_rgba(0,0,0,0.2)] text-[12px] text-[var(--text-muted)] select-text"
+      className="usage-card-in z-[70] w-[420px] max-w-[calc(100vw-16px)] rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-[0_16px_40px_-12px_rgba(0,0,0,0.55),0_2px_8px_rgba(0,0,0,0.2)] text-[13px] text-[var(--text-muted)] select-text"
     >
       {children}
     </div>,
@@ -158,17 +163,17 @@ const Popover: React.FC<{
 };
 
 const CardHeader: React.FC<{ dot: string; title: string; right?: React.ReactNode }> = ({ dot, title, right }) => (
-  <div className="flex items-center justify-between gap-3 px-3.5 h-10 border-b border-[var(--border)]">
-    <span className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+  <div className="flex items-center justify-between gap-3 px-4 h-11 border-b border-[var(--border)]">
+    <span className="flex items-center gap-2 font-medium text-[14px] text-[var(--text-primary)] whitespace-nowrap">
       <span className="w-2 h-2 rounded-full" style={{ background: dot }} />
       {title}
     </span>
-    {right && <span className="flex items-center gap-1.5 text-[11px] text-[var(--text-dim)] truncate">{right}</span>}
+    {right && <span className="flex items-center gap-1.5 text-[12px] text-[var(--text-dim)] whitespace-nowrap">{right}</span>}
   </div>
 );
 
 const Section: React.FC<{ children: React.ReactNode; last?: boolean }> = ({ children, last }) => (
-  <div className={`px-3.5 py-3 space-y-3 ${last ? '' : 'border-b border-[var(--border)]'}`}>{children}</div>
+  <div className={`px-4 py-3.5 space-y-3.5 ${last ? '' : 'border-b border-[var(--border)]'}`}>{children}</div>
 );
 
 const MeterRow: React.FC<{
@@ -179,14 +184,14 @@ const MeterRow: React.FC<{
   noteWarn?: boolean;
 }> = ({ label, pct, value, note, noteWarn }) => (
   <div>
-    <div className="flex items-baseline justify-between gap-3 mb-1.5">
-      <span className="text-[var(--text-primary)]">{label}</span>
-      <span className="tabular-nums text-[11.5px]">{value}</span>
+    <div className="flex items-baseline justify-between gap-4 mb-2">
+      <span className="text-[var(--text-primary)] whitespace-nowrap">{label}</span>
+      <span className="tabular-nums text-[12.5px] whitespace-nowrap">{value}</span>
     </div>
-    <Meter pct={pct} className="w-full h-1.5" />
+    <Meter pct={pct} className="w-full h-2" />
     {note && (
       <div
-        className="mt-1.5 text-[11px]"
+        className="mt-2 text-[12px]"
         style={{ color: noteWarn ? 'var(--modified-fg)' : 'var(--text-dim)' }}
       >
         {note}
@@ -196,9 +201,9 @@ const MeterRow: React.FC<{
 );
 
 const Row: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
-  <div className="flex items-baseline justify-between gap-3">
-    <span>{label}</span>
-    <span className="tabular-nums text-[var(--text-primary)]">{children}</span>
+  <div className="flex items-baseline justify-between gap-4">
+    <span className="whitespace-nowrap">{label}</span>
+    <span className="tabular-nums text-[var(--text-primary)] whitespace-nowrap">{children}</span>
   </div>
 );
 
@@ -212,7 +217,8 @@ const QUOTA_NOTE: Record<Exclude<Claude['quota_status'], 'ok'>, string> = {
 
 function ClaudeCard({ c, now }: { c: Claude; now: number }) {
   const q = c.quota;
-  const ctxPct = c.ctx_window ? (c.ctx_tokens / c.ctx_window) * 100 : 0;
+  const ctxPct = ctxPercent(c.ctx_tokens, c.ctx_window);
+  const ctxAge = c.ctx_updated_at ? Math.max(0, nowSecs(now) - c.ctx_updated_at) : 0;
   const model = c.model ? modelLabel(c.model) : '';
   const plan = c.plan ? c.plan[0].toUpperCase() + c.plan.slice(1) : '';
   const five = q?.five_hour;
@@ -273,7 +279,7 @@ function ClaudeCard({ c, now }: { c: Claude; now: number }) {
         </Section>
       ) : (
         <Section>
-          <Row label="5-hour block (local logs)">
+          <Row label="5-hour block · local logs">
             {c.block_resets_at > 0 ? (
               <>
                 {fmtTokens(c.block_tokens)} tokens
@@ -283,7 +289,7 @@ function ClaudeCard({ c, now }: { c: Claude; now: number }) {
               <span className="text-[var(--text-dim)]">No active block</span>
             )}
           </Row>
-          <p className="text-[11px] leading-relaxed text-[var(--text-dim)]">
+          <p className="text-[12px] leading-relaxed text-[var(--text-dim)]">
             {QUOTA_NOTE[c.quota_status === 'ok' ? 'error' : c.quota_status] ?? QUOTA_NOTE.error}
           </p>
         </Section>
@@ -301,9 +307,12 @@ function ClaudeCard({ c, now }: { c: Claude; now: number }) {
             }
             note={
               c.ctx_updated_at
-                ? `Latest conversation in this workspace · ${fmtDuration(nowSecs(now) - c.ctx_updated_at)} ago`
-                : 'Latest conversation in this workspace'
+                ? `Latest conversation here · ${ctxAge < 60 ? 'just now' : `${fmtDuration(ctxAge)} ago`}${
+                    ctxAge > CTX_RECENT_SECS ? ' · idle, may be outdated' : ''
+                  }`
+                : 'Latest conversation here'
             }
+            noteWarn={ctxAge > CTX_RECENT_SECS}
           />
         </Section>
       )}
@@ -317,7 +326,7 @@ function ClaudeCard({ c, now }: { c: Claude; now: number }) {
 
 function CodexCard({ c, now }: { c: Codex; now: number }) {
   const windows = [c.primary, c.secondary].filter((w): w is RateWindow => !!w);
-  const ctxPct = c.ctx_window ? (c.ctx_tokens / c.ctx_window) * 100 : 0;
+  const ctxPct = ctxPercent(c.ctx_tokens, c.ctx_window);
   return (
     <>
       <CardHeader dot="#10a37f" title="Codex" />
@@ -403,7 +412,7 @@ const Tag: React.FC<{ children: React.ReactNode }> = ({ children }) => <span cla
 
 function ClaudeInline({ c, now }: { c: Claude; now: number }) {
   const q = c.quota;
-  const ctxPct = c.ctx_window ? (c.ctx_tokens / c.ctx_window) * 100 : 0;
+  const ctxPct = ctxPercent(c.ctx_tokens, c.ctx_window);
   const ctxRecent = c.ctx_tokens > 0 && c.ctx_updated_at > 0 && nowSecs(now) - c.ctx_updated_at <= CTX_RECENT_SECS;
 
   if (q && (q.five_hour || q.seven_day)) {
