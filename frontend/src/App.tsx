@@ -87,6 +87,7 @@ import {
 import { flushPrefs, getBootstrap, hasPersistedPref, setPref, setPrefs } from './prefs';
 import type { LiveTask } from './components/TerminalPanel';
 import { EditorStatusItem } from './components/EditorStatusItem';
+import { mediaKind } from './utils/media';
 
 /** Files whose changes can add, remove or rename Run tasks. */
 const TASK_SOURCE_RE =
@@ -123,6 +124,8 @@ const AgentPanel = lazy(() =>
 );
 const loadQuickOpen = () => import('./components/QuickOpen');
 const QuickOpen = lazy(() => loadQuickOpen().then((m) => ({ default: m.QuickOpen })));
+// Image / media / hex viewers: own chunk, fetched the first time a non-text file opens.
+const FileViewer = lazy(() => import('./components/FileViewer'));
 // Preload the default workbench panes right away and QuickOpen once idle.
 if (typeof window !== 'undefined') {
   void loadTerminalPanel();
@@ -404,6 +407,9 @@ export function App() {
     path: string;
     content: string;
     binary: boolean;
+    size?: number;
+    /** Disk mtime (ms): versions raw URLs for the image / media / hex viewers. */
+    mtime?: number;
   } | null>(null);
 
   // Live agent edits (driven by the file watcher, so it works for any agent or tool)
@@ -442,7 +448,10 @@ export function App() {
   const contentCacheRef = useRef(
     new Map<
       string,
-      { diff?: GitDiffRes; file?: { path: string; content: string; binary: boolean } }
+      {
+        diff?: GitDiffRes;
+        file?: { path: string; content: string; binary: boolean; size?: number; mtime?: number };
+      }
     >()
   );
   const activeTabIdRef = useRef<string | null>(null);
@@ -795,11 +804,15 @@ export function App() {
         ) {
           snapshotsRef.current.set(activeTab.path, f.content);
         }
-        const fd = { path: activeTab.path, content: f.content, binary: f.binary };
+        const fd = { path: activeTab.path, content: f.content, binary: f.binary, size: f.size, mtime: f.mtime };
         remember({ file: fd });
         if (isCurrent()) {
           setFileData((prev) =>
-            prev && prev.path === fd.path && prev.content === fd.content && prev.binary === fd.binary
+            prev &&
+            prev.path === fd.path &&
+            prev.content === fd.content &&
+            prev.binary === fd.binary &&
+            prev.mtime === fd.mtime
               ? prev
               : fd
           );
@@ -2786,6 +2799,16 @@ export function App() {
                   }
                   followEdits={followEdits}
                   userActivityRef={userActivityRef}
+                />
+              </Suspense>
+            ) : mediaKind(activeTab.path) || (fileData?.path === activeTab.path && fileData.binary) ? (
+              <Suspense fallback={null}>
+                <FileViewer
+                  key={activeTab.path}
+                  path={activeTab.path}
+                  kind={mediaKind(activeTab.path)}
+                  meta={fileData && fileData.path === activeTab.path ? fileData : null}
+                  onToast={showToast}
                 />
               </Suspense>
             ) : (

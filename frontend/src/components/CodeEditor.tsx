@@ -59,8 +59,11 @@ import {
 
 // react-markdown + rehype-sanitize are heavy; only fetch them when a markdown preview opens.
 const MarkdownMessage = React.lazy(() => import('./MarkdownView').then((m) => ({ default: m.MarkdownMessage })));
+// SVG preview shares the image viewer chunk (zoom / pan / checkerboard).
+const ImageViewer = React.lazy(() => import('./FileViewer').then((m) => ({ default: m.ImageViewer })));
 import type { LiteTheme } from '../themes';
 import { clearEditorStatus, publishEditorStatus } from '../editorStatus';
+import { isSvgPath } from '../utils/media';
 
 interface CodeEditorProps {
   path: string;
@@ -578,10 +581,12 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     return () => clearTimeout(t);
   }, [liveAt]);
   const isMarkdown = isMarkdownPath(path);
-  // Markdown opens rendered, except for a jump-to-line or unreviewed agent edits (the preview
+  const isSvg = isSvgPath(path);
+  const hasPreview = isMarkdown || isSvg;
+  // Markdown / SVG open rendered, except for a jump-to-line or unreviewed agent edits (the preview
   // would hide the inline review and its Keep / Undo buttons).
   const initialMode = (): 'source' | 'preview' =>
-    isMarkdown && !jumpToLine && reviewBase == null ? 'preview' : 'source';
+    hasPreview && !jumpToLine && reviewBase == null ? 'preview' : 'source';
   const [mode, setMode] = useState<'source' | 'preview'>(initialMode);
   const modeRef = useRef(mode);
   modeRef.current = mode;
@@ -595,6 +600,15 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   useEffect(() => {
     setPreviewText(content);
   }, [content]);
+
+  // SVG preview renders the (possibly unsaved) text through <img>, which never runs its scripts.
+  const [svgUrl, setSvgUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isSvg || mode !== 'preview') return setSvgUrl(null);
+    const url = URL.createObjectURL(new Blob([previewText], { type: 'image/svg+xml' }));
+    setSvgUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [isSvg, mode, previewText]);
 
   const switchMode = (next: 'source' | 'preview') => {
     if (next === 'preview' && viewRef.current) setPreviewText(viewRef.current.state.doc.toString());
@@ -881,7 +895,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       if (viewRef.current !== view) return;
       view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
     };
-    if (isMarkdown && modeRef.current === 'preview') {
+    if (hasPreview && modeRef.current === 'preview') {
       // The editor is hidden behind the preview: show the source, then scroll once it is laid out.
       setMode('source');
       requestAnimationFrame(() => {
@@ -1063,7 +1077,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
           )}
         </div>
         <div className="flex items-center gap-2">
-          {isMarkdown && (
+          {hasPreview && (
             <div className="flex items-center rounded-md border border-[var(--border)] overflow-hidden">
               {(['preview', 'source'] as const).map((m) => (
                 <button
@@ -1142,8 +1156,13 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
           </div>
         </div>
       )}
+      {isSvg && mode === 'preview' && (
+        <div className="flex-1 min-h-0 flex flex-col bg-[var(--bg-base)]">
+          <Suspense fallback={null}>{svgUrl && <ImageViewer src={svgUrl} />}</Suspense>
+        </div>
+      )}
       <div
-        className={`relative flex-1 min-h-0 ${isMarkdown && mode === 'preview' ? 'hidden' : 'flex flex-col'}`}
+        className={`relative flex-1 min-h-0 ${hasPreview && mode === 'preview' ? 'hidden' : 'flex flex-col'}`}
       >
         <div ref={containerRef} className="flex-1 min-h-0 overflow-hidden" />
         {reviewCount > 0 && reviewMarks.lines.length > 0 && (

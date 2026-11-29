@@ -5056,6 +5056,7 @@ dependencies = [
  "tauri-build",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tower-http 0.7.1",
  "tree-sitter",
  "tree-sitter-bash",

@@ -161,7 +161,7 @@ export const api = {
     jsonFetch<TreeEntry[]>(`/api/files/tree?path=${encodeURIComponent(path)}`),
   listFiles: () => jsonFetch<string[]>('/api/files/list'),
   readFile: (path: string) =>
-    jsonFetch<{ path: string; content: string; size: number; binary: boolean }>(
+    jsonFetch<{ path: string; content: string; size: number; mtime: number; binary: boolean }>(
       `/api/files/read?path=${encodeURIComponent(path)}`
     ),
   writeFile: (path: string, content: string) =>

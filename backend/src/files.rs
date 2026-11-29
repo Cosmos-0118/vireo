@@ -7,7 +7,8 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +45,8 @@ pub struct ReadFileRes {
     pub path: String,
     pub content: String,
     pub size: usize,
+    /// Last-modified time (ms since epoch); versions `/api/files/raw` URLs.
+    pub mtime: u64,
     pub binary: bool,
 }
 
@@ -322,58 +325,190 @@ pub async fn read_file(
     const CAP: u64 = 2 * 1024 * 1024;
     let not_found = |e: std::io::Error| (StatusCode::NOT_FOUND, e.to_string());
     let file = tokio::fs::File::open(&full).await.map_err(not_found)?;
-    let total = file.metadata().await.map_err(not_found)?.len() as usize;
-    let mut bytes = Vec::with_capacity((total as u64).min(CAP) as usize);
-    tokio::io::AsyncReadExt::read_to_end(&mut tokio::io::AsyncReadExt::take(file, CAP), &mut bytes)
-        .await
-        .map_err(not_found)?;
+    let meta = file.metadata().await.map_err(not_found)?;
+    let total = meta.len() as usize;
+    let mtime = mtime_ms(&meta);
+    let binary = |path: String| ReadFileRes { path, content: String::new(), size: total, mtime, binary: true };
 
-    let is_binary = bytes.iter().take(4096).any(|&b| b == 0);
-    if is_binary {
-        return Ok(Json(ReadFileRes {
-            path: q.path,
-            content: String::new(),
-            size: total,
-            binary: true,
-        }));
+    // Images, audio and video are rendered from `/api/files/raw`: don't read their bytes here.
+    if is_media_path(&full) {
+        return Ok(Json(binary(q.path)));
     }
+    let mut reader = file.take(CAP);
+    let mut bytes = Vec::with_capacity((total as u64).min(CAP) as usize);
+    // Sniff the head first so binary files return without reading up to 2 MB.
+    (&mut reader).take(4096).read_to_end(&mut bytes).await.map_err(not_found)?;
+    if bytes.contains(&0) {
+        return Ok(Json(binary(q.path)));
+    }
+    reader.read_to_end(&mut bytes).await.map_err(not_found)?;
 
     Ok(Json(ReadFileRes {
         path: q.path,
         content: String::from_utf8_lossy(&bytes).to_string(),
         size: total,
+        mtime,
         binary: false,
     }))
 }
 
-/// Streams a workspace image (used by the Markdown preview for relative `![](img.png)` links).
-/// Only `image/*` files up to 20 MB are served; everything else is refused.
+fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Formats the viewer renders natively (`<img>` / `<video>` / `<audio>`). Kept in sync with
+/// `frontend/src/utils/media.ts`. SVG is absent on purpose: it is text and opens in the editor.
+const MEDIA_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "jfif", "pjpeg", "gif", "webp", "avif", "bmp", "ico", "apng", "mp4", "m4v",
+    "webm", "ogv", "mov", "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus",
+];
+
+fn is_media_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MEDIA_EXTS.iter().any(|m| m.eq_ignore_ascii_case(e)))
+}
+
+/// Real MIME type for renderable media (and SVG, for Markdown previews); anything else is served as
+/// opaque bytes for the hex viewer, so the webview never interprets it.
+fn raw_content_type(p: &Path) -> String {
+    let svg = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    if svg || is_media_path(p) {
+        let mime = mime_guess::from_path(p).first_or_octet_stream();
+        let t = mime.type_();
+        if t == mime_guess::mime::IMAGE || t == mime_guess::mime::VIDEO || t == mime_guess::mime::AUDIO {
+            return mime.to_string();
+        }
+    }
+    "application/octet-stream".into()
+}
+
+#[derive(Debug, PartialEq)]
+enum ByteRange {
+    /// No usable `Range` header: send the whole file (RFC 9110 allows ignoring odd ranges).
+    Full,
+    /// Inclusive `start..=end`.
+    Part(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_byte_range(header: Option<&str>, total: u64) -> ByteRange {
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
+        return ByteRange::Full;
+    };
+    // Multipart ranges aren't used by any viewer; serving the full body is valid.
+    let Some((a, b)) = spec.split_once('-').filter(|_| !spec.contains(',')) else {
+        return ByteRange::Full;
+    };
+    let (a, b) = (a.trim(), b.trim());
+    let (start, end) = if a.is_empty() {
+        match b.parse::<u64>() {
+            Ok(n) if n > 0 && total > 0 => (total.saturating_sub(n), total - 1),
+            Ok(_) => return ByteRange::Unsatisfiable,
+            Err(_) => return ByteRange::Full,
+        }
+    } else {
+        let Ok(s) = a.parse::<u64>() else { return ByteRange::Full };
+        let e = if b.is_empty() {
+            u64::MAX
+        } else {
+            match b.parse::<u64>() {
+                Ok(e) if e >= s => e,
+                _ => return ByteRange::Full,
+            }
+        };
+        (s, e.min(total.saturating_sub(1)))
+    };
+    if start >= total {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Part(start, end)
+}
+
+#[derive(Deserialize)]
+pub struct RawQuery {
+    pub path: String,
+    /// Version stamp (the file's mtime). Versioned URLs are immutable, so the webview caches them.
+    #[serde(default)]
+    pub v: Option<String>,
+}
+
+/// Streams workspace bytes for the image / media / hex viewers and Markdown image links.
+/// Supports single `Range` requests (media seeking, hex paging) and never buffers the whole file.
 pub async fn read_raw(
     State(state): State<AppState>,
-    Query(q): Query<ReadFileQuery>,
+    Query(q): Query<RawQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
+    use axum::http::header;
     let ws = state.workspace_path().await;
     let full = resolve_safe_path(&ws, &q.path).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let mime = mime_guess::from_path(&full).first_or_octet_stream();
-    if mime.type_() != mime_guess::mime::IMAGE {
-        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "Only images are served".into()));
+    let not_found = |e: std::io::Error| (StatusCode::NOT_FOUND, e.to_string());
+    let mut file = tokio::fs::File::open(&full).await.map_err(not_found)?;
+    let meta = file.metadata().await.map_err(not_found)?;
+    if !meta.is_file() {
+        return Err((StatusCode::NOT_FOUND, "Not a file".into()));
     }
-    let meta = tokio::fs::metadata(&full)
-        .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    if meta.len() > 20 * 1024 * 1024 {
-        return Err((StatusCode::PAYLOAD_TOO_LARGE, "Image too large".into()));
+    let total = meta.len();
+    let builder = axum::response::Response::builder()
+        .header(header::CONTENT_TYPE, raw_content_type(&full))
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+        .header(header::ACCEPT_RANGES, "bytes");
+    let range = parse_byte_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), total);
+    let (builder, start, len) = match range {
+        ByteRange::Full => (builder.status(StatusCode::OK), 0, total),
+        ByteRange::Part(s, e) => (
+            builder
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{total}")),
+            s,
+            e - s + 1,
+        ),
+        ByteRange::Unsatisfiable => {
+            return Ok(builder
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(axum::body::Body::empty())
+                .unwrap());
+        }
+    };
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start)).await.map_err(not_found)?;
     }
-    let bytes = tokio::fs::read(&full)
-        .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    Ok(axum::response::Response::builder()
-        .header("Content-Type", mime.as_ref())
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Content-Security-Policy", "sandbox")
-        .header("Cache-Control", "no-cache")
-        .body(axum::body::Body::from(bytes))
+    let cache = if q.v.is_some() { "private, max-age=31536000, immutable" } else { "no-cache" };
+    let body = tokio_util::io::ReaderStream::with_capacity(file.take(len), 64 * 1024);
+    Ok(builder
+        .header(header::CACHE_CONTROL, cache)
+        .header(header::CONTENT_LENGTH, len)
+        .body(axum::body::Body::from_stream(body))
         .unwrap())
+}
+
+#[cfg(test)]
+mod raw_tests {
+    use super::{parse_byte_range as p, ByteRange::*};
+
+    #[test]
+    fn byte_ranges() {
+        assert_eq!(p(None, 100), Full);
+        assert_eq!(p(Some("bytes=0-"), 100), Part(0, 99));
+        assert_eq!(p(Some("bytes=10-19"), 100), Part(10, 19));
+        assert_eq!(p(Some("bytes=90-500"), 100), Part(90, 99));
+        assert_eq!(p(Some("bytes=-10"), 100), Part(90, 99));
+        assert_eq!(p(Some("bytes=-500"), 100), Part(0, 99));
+        assert_eq!(p(Some("bytes=100-"), 100), Unsatisfiable);
+        assert_eq!(p(Some("bytes=0-"), 0), Unsatisfiable);
+        assert_eq!(p(Some("bytes=-0"), 100), Unsatisfiable);
+        assert_eq!(p(Some("bytes=5-1"), 100), Full);
+        assert_eq!(p(Some("bytes=0-1,5-6"), 100), Full);
+        assert_eq!(p(Some("items=0-1"), 100), Full);
+    }
 }
 
 pub async fn write_file(
