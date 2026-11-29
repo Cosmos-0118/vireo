@@ -136,7 +136,8 @@ fn run_op_inner(ws: &Path, op: &str, a: &Value) -> Result<String, String> {
             if let Some(specs) = a.get("specs").and_then(|v| v.as_array()).filter(|l| !l.is_empty()) {
                 let mut parts = Vec::new();
                 for spec in specs.iter().filter_map(|v| v.as_str()) {
-                    parts.push(outline(ws, split_view_spec(spec).0, cwd.as_deref())?);
+                    let spec = split_view_spec(spec).0;
+                    parts.push(outline(ws, spec, cwd.as_deref()).unwrap_or_else(|e| format!("# {spec}: {e}")));
                 }
                 return Ok(parts.join("\n"));
             }

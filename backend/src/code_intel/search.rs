@@ -217,6 +217,8 @@ fn rg_search(
         "!target",
         "--glob",
         "!dist",
+        // CRLF files: `$` should match before `\r\n`, as it does in the built-in fallback.
+        "--crlf",
         "--max-filesize",
         "2M",
     ]);

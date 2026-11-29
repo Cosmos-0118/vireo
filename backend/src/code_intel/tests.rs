@@ -1158,6 +1158,36 @@ fn batched_view_and_outline_cover_every_file() {
 }
 
 #[test]
+fn crlf_trees_create_search_and_batch_with_a_bad_spec() {
+    let ws = tmp("crlf-tree");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/a.ts"), "const a = 1;\r\nconst b = 2;\r\n").unwrap();
+
+    // `create` follows the neighbours' CRLF, also in a fresh sub-folder (parent decides).
+    let r = super::edit::create(&ws, "src/b.ts", "export const x = 1;\nexport const y = 2;\n", false, None).unwrap();
+    assert!(r.contains("CRLF"), "{r}");
+    assert_eq!(std::fs::read_to_string(ws.join("src/b.ts")).unwrap(), "export const x = 1;\r\nexport const y = 2;\r\n");
+    super::edit::create(&ws, "src/new/c.ts", "const c = 3;\n", false, None).unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("src/new/c.ts")).unwrap(), "const c = 3;\r\n");
+    // LF trees stay LF.
+    std::fs::create_dir_all(ws.join("lf")).unwrap();
+    std::fs::write(ws.join("lf/a.rs"), "fn a() {}\n").unwrap();
+    super::edit::create(&ws, "lf/b.rs", "fn b() {}\n", false, None).unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("lf/b.rs")).unwrap(), "fn b() {}\n");
+
+    // `$` matches at the end of CRLF lines.
+    let out = search(&ws, r"= 2;$", &SearchOpts::default()).unwrap();
+    assert!(out.contains("src/a.ts") && out.contains("const b = 2;"), "{out}");
+
+    // A bad spec in a batch is reported inline; the good ones still show.
+    let out = run_op(&ws, "view", &json!({"specs": ["src/a.ts:1..1", "nope.rs", "src/b.ts:Missing", "lf/a.rs"]})).unwrap();
+    assert!(out.contains("const a = 1;") && out.contains("fn a() {}"), "{out}");
+    assert!(out.contains("# nope.rs:") && out.contains("# src/b.ts:Missing:"), "{out}");
+    let o = run_op(&ws, "outline", &json!({"specs": ["nope.rs", "lf/a.rs"]})).unwrap();
+    assert!(o.contains("# nope.rs:") && o.contains("fn a()"), "{o}");
+}
+
+#[test]
 fn edit_batch_mixes_selectors_across_files() {
     let ws = tmp("edit-batch-mixed");
     std::fs::write(ws.join("a.rs"), "fn one() {}\nfn two() {}\nfn three() {}\n").unwrap();

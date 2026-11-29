@@ -195,7 +195,8 @@ pub fn view_many(ws: &Path, specs: &[String], cwd: Option<&Path>) -> Result<Stri
         let max_bytes = (bytes_left / left).max(1_500).min(bytes_left);
         let max_lines = (MAX_VIEW_LINES.saturating_sub(lines_used) / left).max(25);
         let (p, t) = split_view_spec(raw);
-        let chunk = view_budget(ws, p, t, cwd, max_lines, max_bytes)?;
+        // One bad spec shouldn't hide the others: report it inline and keep going.
+        let chunk = view_budget(ws, p, t, cwd, max_lines, max_bytes).unwrap_or_else(|e| format!("# {raw}: {e}\n"));
         lines_used += chunk.lines().count();
         if idx > 0 && !out.ends_with('\n') {
             out.push('\n');

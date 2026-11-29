@@ -796,19 +796,23 @@ pub fn apply_patch(
     Ok(out)
 }
 
-/// Line ending for a new file: follow its neighbours (the first sibling with a newline decides),
-/// defaulting to LF.
-fn sibling_eol(full: &Path) -> &'static str {
-    let Some(dir) = full.parent() else { return "\n" };
-    let Ok(rd) = std::fs::read_dir(dir) else { return "\n" };
-    for e in rd.flatten().take(40) {
-        let p = e.path();
-        if !p.is_file() || lang_for(&p.to_string_lossy()).is_none() {
-            continue;
+/// Line ending for a new file: follow its neighbours (the first source file with a newline decides),
+/// looking in up to three parent folders when the target folder has none, defaulting to LF.
+pub(crate) fn sibling_eol(full: &Path) -> &'static str {
+    for dir in full.ancestors().skip(1).take(4) {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten().take(40) {
+            let p = e.path();
+            if !p.is_file() || lang_for(&p.to_string_lossy()).is_none() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&p) else { continue };
+            if let Some(i) = bytes.iter().take(1 << 16).position(|&b| b == b'\n') {
+                return if i > 0 && bytes[i - 1] == b'\r' { "\r\n" } else { "\n" };
+            }
         }
-        let Ok(bytes) = std::fs::read(&p) else { continue };
-        if let Some(i) = bytes.iter().take(1 << 16).position(|&b| b == b'\n') {
-            return if i > 0 && bytes[i - 1] == b'\r' { "\r\n" } else { "\n" };
+        if dir.join(".git").exists() {
+            break; // never look past the repository root
         }
     }
     "\n"

@@ -7,21 +7,9 @@ use std::path::{Path, PathBuf};
 
 use super::code_intel;
 
-/// Sent in the MCP `initialize` reply: exact argument shapes, so a host that lazy-loads tool
-/// schemas needs no extra round trip to learn them.
-const MCP_INSTRUCTIONS: &str = r##"vx tool arguments (JSON). Anchors `N#hh` come from view/search/edit output; edits return fresh ones, so never re-view after editing. Anchors elsewhere in the file auto-relocate when earlier edits shift lines, so keep using them. A plain line number (`57`, `57..60`) works wherever an anchor does (it must be current); `57|let x` also checks the line's text.
-- map {query?, dir?} · search {query, path?, glob?, literal?, ignore_case?, context?, files_only?}
-- view {path, target?: "10..50" | "10..30,80..100" | "Symbol", outline?: true} or {specs: ["a.rs:10..50", "b.rs:Foo"], outline?: true}
-Edit, pick one:
-- by anchor: edit {path, at: "12#ab..15#cd" | "12..15" | "delete 12" | "after 12#ab" | "before 12" | "top" | "bottom" | "imports", new_text} (`at` = `start`; the inline word replaces `op`, which still works: replace|insert_after|insert_before|delete)
-- by exact text (no view): edit {path, old_text, new_text}: old_text may be part of a line; add `at` (a range) or `symbol` to search only there
-- by symbol (no view): edit {path, at: "symbol Foo::bar" | "after symbol Foo" | "delete symbol Foo", new_text}, or {path, symbol, new_text, op?}; a replace keeps the doc comment/attributes above it unless new_text starts with its own
-- many at once: edit {path?, edits: [{at | old_text | symbol, new_text?, path?}]} (any mix, any files, atomic; every entry refers to the file as it is now) · replace {rules: [{old, new, regex?}], path?, glob?} · apply {patch}
-- hunks only: edit {path, patch: "@@ delete 57\n@@ 60..62\nnew code, no + prefixes needed"}
-- replace {old, new, path?, glob?, regex?, expected?, dry_run?}: literal by default; regex replacement uses $1 / ${1}
-- apply {patch: "*** Update File: a.rs\n@@ 12#ab..15#cd\n+new line"}; other hunks: @@ symbol Foo::bar (+lines replace it) · @@ after symbol Foo · @@ delete symbol Foo · @@ top|bottom|after imports
-- check {cmd?, dir?, warnings?}: a build still running after 60s returns a job id; call check {job} to wait.
-- release {action?: status|preflight|notes|bump|draft|publish|verify|activity, version?, dry_run?, ...}: `status` (default) says what to do next; `draft` stages a private GitHub draft (CI-mode tag pushes publish publicly); always publish {dry_run:true} first."##;
+/// Sent in the MCP `initialize` reply and shown in every session, so it stays a short pointer;
+/// argument shapes and edge cases live in each tool's schema, which hosts load only on use.
+const MCP_INSTRUCTIONS: &str = "vx: repo map/search/view, anchored edits and build checks. Schemas may be deferred: load map, search, view, symbol, edit, replace, apply, check together before first use. Anchors `N#hh` come from view/search/edit; edits return fresh ones, so never re-view after editing.";
 
 pub fn mcp_tools(read_only: bool) -> Value {
     let mut tools = vec![
@@ -76,7 +64,7 @@ pub fn mcp_tools(read_only: bool) -> Value {
         tools.extend([
             json!({
                 "name": "apply",
-                "description": "Apply a multi-file V4A patch atomically (`*** Update File:` / `*** Add File:` / `*** Delete File:`). Hunks: anchored `@@ 12#ab..15#cd`, `@@ after 12#ab`, `@@ before 12#ab`, `@@ delete 12#ab..15#cd` (write ONLY `+` lines; the anchors name the replaced lines); by symbol `@@ symbol Foo::bar` (+lines replace it), `@@ after symbol Foo`, `@@ before symbol Foo`, `@@ delete symbol Foo`; anchor-free `@@ top`, `@@ bottom`, `@@ after imports` (skips imports already present); classic `@@` context hunks (` `, `-`, `+`). Anchors refer to pre-patch lines. Paths auto-resolve unique suffixes.",
+                "description": "Apply a multi-file V4A patch atomically (`*** Update File:` / `*** Add File:` / `*** Delete File:`). Hunks: anchored `@@ 12#ab..15#cd`, `@@ after 12#ab`, `@@ before 12#ab`, `@@ delete 12#ab..15#cd` (write ONLY `+` lines; the anchors name the replaced lines, so `@@ 12#ab` replaces line 12: use `@@ after 12#ab` to insert); by symbol `@@ symbol Foo::bar` (+lines replace it), `@@ after symbol Foo`, `@@ before symbol Foo`, `@@ delete symbol Foo`; anchor-free `@@ top`, `@@ bottom`, `@@ after imports` (skips imports already present); classic `@@` context hunks (` `, `-`, `+`). Anchors refer to pre-patch lines. Add File matches neighbouring line endings. Paths auto-resolve unique suffixes.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -110,7 +98,7 @@ pub fn mcp_tools(read_only: bool) -> Value {
             }),
             json!({
                 "name": "edit",
-                "description": "Edit by anchor (`start`), exact text (`old_text`) or symbol name (`symbol`); batch many in `edits` (any mix, any files). Returns fresh anchors and any new syntax errors with the offending lines. Paths auto-resolve unique suffixes.",
+                "description": "Edit by anchor (`start`), exact text (`old_text`) or symbol name (`symbol`); batch many in `edits` (any mix, any files). `at: \"N#hh\"` REPLACES line N (insert with `after N` / `before N`); a plain line number works where an anchor does, and anchors elsewhere in the file auto-relocate after earlier edits shift lines. A symbol replace keeps the doc comment/attributes above it unless new_text starts with its own. Returns fresh anchors and any new syntax errors with the offending lines. Paths auto-resolve unique suffixes.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

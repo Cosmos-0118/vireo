@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use super::patch::{apply_patch, closest_hint, seek_lines};
+use super::patch::{apply_patch, closest_hint, seek_lines, sibling_eol};
 use super::doc::{line_hash, parse_anchor_in_doc, read_doc_smart, splice, syntax_note, text_to_lines, Doc};
 use super::symbols::{find_symbol, lang_for, symbols, syntax_errors, Lang};
 use super::util::{command, rel_of, resolve_existing, resolve_new_file, run_capture, with_note};
@@ -180,8 +180,17 @@ pub fn create(ws: &Path, path: &str, content: &str, force: bool, cwd: Option<&Pa
         let _ = std::fs::create_dir_all(parent);
     }
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    // Match the neighbours' line endings (LF input into a CRLF tree), unless the caller sent CRLF.
+    let crlf = content.contains('\n') && !content.contains("\r\n") && sibling_eol(&full) == "\r\n";
+    let converted;
+    let content = if crlf {
+        converted = content.replace('\n', "\r\n");
+        converted.as_str()
+    } else {
+        content
+    };
     std::fs::write(&full, content.as_bytes()).map_err(|e| format!("cannot write {rel}: {e}"))?;
-    let mut msg = format!("Created {rel} ({} bytes).", content.len());
+    let mut msg = format!("Created {rel} ({} bytes{}).", content.len(), if crlf { ", CRLF like its neighbours" } else { "" });
     if let Some(errs) = syntax_errors(lang_for(&rel), content) {
         if let Some((row, m)) = errs.first() {
             msg.push_str(&format!("\n{}", syntax_note(&Doc::parse(content), *row, m, "syntax error")));
