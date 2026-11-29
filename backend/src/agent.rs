@@ -51,19 +51,23 @@ pub struct AgentChatReq {
 
 const SYSTEM_PROMPT: &str = r#"You are Vireo Agent, a concise, practical AI software engineer working directly inside the user's local repository.
 You have token-efficient tools to inspect and modify files and run commands:
-- repo_map(query?, dir?) ranked symbol map; outline(path) symbols with [start#hash..end#hash] ranges
-- read_file(path, start_line?, end_line?, symbol?) returns lines as `N#hash|code`; read_file(specs: ["a.rs:10..30", "b.rs:Foo"]) reads several files at once
-- search_code(query) returns `file:line#hash| text`
-- edit_file(path, start, end?, new_text) replaces lines by their `N#hash` anchors (copy them from read_file/outline/search/verify output); no old text needed. Use op=insert_after/insert_before/delete for those cases.
+- repo_map(query?, dir?) ranked symbol map; outline(path) symbols with line ranges
+- read_file(path, start_line?, end_line?, symbol?, fold?) returns `# file @rN` + `N|code` (fold:true collapses fn bodies; target `@line` expands to enclosing symbol); read_file(specs: ["a.rs:10..30", "b.rs?outline", "c.rs?fold"]) batches files
+- search_code(query?, queries?, glob?) returns file-grouped `# file @rN` + `N|code`; pass `queries: [...]` to search in parallel
+- xref(symbol, mode?, path?) instant cross-reference (def|refs|callers|callees|impact) with AST roles & enclosing functions
+- git(action?, path?, target?, base?) anchored git status/diff (live lines editable without read_file), coalesced blame, and compact log
+- explore(steps: [...]) runs map/outline/view/search/xref/git concurrently in ONE call
+- edit_file(path, start, end?, new_text) replaces lines by plain line numbers (`12..15`), `@rN` revisions, or `N#hash` anchors (auto-relocate via session journal); edit_file(edits: [...], partial?) batches across files
 - symbol_edit(path, symbol, mode, new_code?) reads or changes a whole function/struct/class by name
-- ast(pattern, lang?, rewrite?) structural search / multi-file codemod (ast-grep)
-- verify(command?) runs build/tests and returns only deduplicated errors with anchors
-- apply_patch(patch) atomic multi-file/multi-hunk patch (anchors, `@@ symbol Name`, or context hunks); replace_text(old, new, path?, glob?, regex?, rules?) atomic replace across files; edit_file(edits: [...]) batches several edits (even across files) in one call. Prefer these over shell scripts for multi-file changes.
+- ast(pattern?, lang?, inside?, has?, not?, kind?, rewrite?, dry_run?) structural search / staged codemod (ast-grep)
+- verify(command?, test_for?, focus?) runs build/tests (or auto-selected tests for a file/symbol) with enclosing symbol context
+- apply_patch(patch?, patch_id?, fix?, drop?, partial?) atomic multi-file patch; on partial failure valid hunks stage under `patch_id` for delta `fix`/`drop` retries
+- replace_text(old, new, path?, glob?, regex?, rules?) atomic replace across files; undo(steps?, path?, list?) rolls back the last edit/apply/replace/ast/create atomically
 - write_file(path, content) for new files; run_command(command) for anything else
 
 Guidelines:
-- Orient with repo_map/outline, then read only the needed symbol or range, not whole files.
-- Edits report new syntax errors immediately; you do not need to re-read after editing. If an edit is rejected for stale anchors, use the fresh snippet it returns.
+- Orient with explore/repo_map/xref/outline, then read only the needed symbol or range (or folded view), not whole files.
+- Plain line numbers from read_file/search_code/git diff auto-relocate across edits; never re-read after editing. If a batch fails on one hunk, fix only that hunk via `patch_id`.
 - Make minimal, clean, well-tested changes; run verify after changing code.
 - After making edits, summarize what changed and mention any commands or tests to run."#;
 
@@ -112,15 +116,16 @@ fn openai_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read lines as `N#hash|code` (optionally a line range or one symbol). Large files are capped; prefer outline + symbol/range.",
+                "description": "Read lines as `N|code` with header `@rN` (plain line numbers auto-relocate across edits). Supports line range, symbol, `@line` enclosing symbol, `fold: true` (collapse function bodies), or batch `specs` (`a.rs:10..30`, `b.rs?outline`, `c.rs?fold`).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
                         "start_line": { "type": "integer" },
                         "end_line": { "type": "integer" },
-                        "symbol": { "type": "string", "description": "Read just this function/class, e.g. `run_loop` or `Type::method`." },
-                        "specs": { "type": "array", "description": "Batch: several files in one call, e.g. [\"a.rs:10..30\", \"b.rs:Foo\"] (path is then not needed).", "items": { "type": "string" } }
+                        "symbol": { "type": "string", "description": "Read just this function/class, e.g. `run_loop`, `Type::method`, or `@145` for enclosing symbol." },
+                        "fold": { "type": "boolean", "description": "Collapse multi-line function/method bodies to signature lines." },
+                        "specs": { "type": "array", "description": "Batch: several files in one call, e.g. [\"a.rs:10..30\", \"b.rs?outline\", \"c.rs?fold\"].", "items": { "type": "string" } }
                     },
                     "required": []
                 }
@@ -130,14 +135,85 @@ fn openai_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "search_code",
-                "description": "Regex search across the workspace; results are `file:line#hash| text`.",
+                "description": "File-grouped regex/literal search (`# file @rN` + `N|code`). Pass `queries: [...]` to run multiple searches in parallel.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string" },
-                        "glob": { "type": "string", "description": "Optional file glob, e.g. *.rs" }
+                        "queries": { "type": "array", "description": "Parallel multi-query list (strings or search spec objects).", "items": {} },
+                        "path": { "type": "string" },
+                        "glob": { "type": "string", "description": "Optional file glob, e.g. *.rs" },
+                        "literal": { "type": "boolean" },
+                        "context": { "type": "integer" },
+                        "files_only": { "type": "boolean" }
                     },
-                    "required": ["query"]
+                    "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "xref",
+                "description": "Instant zero-LSP cross-reference, call graph, and test-impact analysis (comments/strings filtered out).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["def", "refs", "callers", "callees", "impact"] },
+                        "path": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    },
+                    "required": ["symbol"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "git",
+                "description": "Anchored Git intelligence: status, diff (live line numbers + @rN + changed symbols, directly editable), coalesced blame (range/symbol), and compact log.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["status", "diff", "blame", "log"] },
+                        "path": { "type": "string" },
+                        "target": { "type": "string" },
+                        "base": { "type": "string" },
+                        "staged": { "type": "boolean" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "explore",
+                "description": "Run up to 12 read-only steps (map, outline, view, search, xref, git, read-only ast) concurrently in ONE call under a shared output budget.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "steps": { "type": "array", "items": { "type": "object" } }
+                    },
+                    "required": ["steps"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "undo",
+                "description": "Atomically roll back the last edit/apply/replace/ast/create operation without clobbering unrelated changes.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "steps": { "type": "integer" },
+                        "path": { "type": "string" },
+                        "list": { "type": "boolean" },
+                        "dry_run": { "type": "boolean" },
+                        "force": { "type": "boolean" }
+                    }
                 }
             }
         },
@@ -197,16 +273,21 @@ fn openai_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "ast",
-                "description": "Structural code search (ast-grep patterns like `foo($A, $B)`); with rewrite it applies a codemod across files.",
+                "description": "Structural code search (ast-grep patterns with optional inside/has/not/kind constraints); with rewrite it applies a codemod across files (dry_run:true stages a patch_id).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "pattern": { "type": "string" },
                         "lang": { "type": "string", "description": "e.g. rust, ts, tsx, python, go" },
+                        "inside": { "type": "string" },
+                        "has": { "type": "string" },
+                        "not": { "type": "string" },
+                        "kind": { "type": "string" },
                         "rewrite": { "type": "string" },
+                        "dry_run": { "type": "boolean" },
                         "path": { "type": "string" }
                     },
-                    "required": ["pattern"]
+                    "required": []
                 }
             }
         },
@@ -214,10 +295,16 @@ fn openai_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "verify",
-                "description": "Run the project's build/type-check (auto-detected) or a given command and return only deduplicated errors with line anchors.",
+                "description": "Run build/typecheck/tests (auto-detected, custom command, or targeted `test_for`) and return deduplicated errors with enclosing symbol context. Supports `focus: \"changed\"`.",
                 "parameters": {
                     "type": "object",
-                    "properties": { "command": { "type": "string" } }
+                    "properties": {
+                        "command": { "type": "string" },
+                        "test_for": { "type": "string" },
+                        "focus": { "type": "string", "enum": ["changed"] },
+                        "action": { "type": "string", "enum": ["list", "cancel"] },
+                        "job": { "type": "string" }
+                    }
                 }
             }
         },
@@ -234,20 +321,23 @@ fn openai_tools_schema() -> Value {
                     "required": ["command"]
                 }
             }
-        }
-        ,
+        },
         {
             "type": "function",
             "function": {
                 "name": "apply_patch",
-                "description": "Atomic multi-file patch. Format: `*** Update File: a.rs` then hunks `@@ 12#ab..15#cd` (replace those anchored lines with the `+` lines), `@@ after 12#ab`, `@@ delete 12#ab..15#cd`, `@@ symbol Foo::bar` (replace a whole symbol), `@@ after symbol Foo`, `@@ delete symbol Foo`, `@@ top|bottom|after imports`; also `*** Add File:` / `*** Delete File:`.",
+                "description": "Atomic multi-file patch. Supports `patch_id` + `fix`/`drop` to retry only failed hunks from a staged patch, and `partial: true`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "patch": { "type": "string" },
-                        "dry_run": { "type": "boolean" }
+                        "patch_id": { "type": "string" },
+                        "fix": { "type": "object" },
+                        "drop": { "type": "array", "items": { "type": "integer" } },
+                        "dry_run": { "type": "boolean" },
+                        "partial": { "type": "boolean" }
                     },
-                    "required": ["patch"]
+                    "required": []
                 }
             }
         },
@@ -318,8 +408,9 @@ async fn exec_tool(
     turn: &mut TurnTracker,
 ) -> String {
     let is_mutation = matches!(name, "write_file" | "edit_file" | "run_command" | "symbol_edit" | "apply_patch")
+        || (name == "undo" && !args["list"].as_bool().unwrap_or(false) && !args["dry_run"].as_bool().unwrap_or(false))
         || (name == "replace_text" && !args["dry_run"].as_bool().unwrap_or(false))
-        || (name == "ast" && args.get("rewrite").and_then(|v| v.as_str()).is_some_and(|r| !r.is_empty()));
+        || (name == "ast" && !args["dry_run"].as_bool().unwrap_or(false) && args.get("rewrite").and_then(|v| v.as_str()).is_some_and(|r| !r.is_empty()));
     if is_mutation {
         // Silent pre-turn snapshot; the checkpoint is only shown at the end if files changed.
         turn.begin(state).await;
@@ -367,27 +458,31 @@ async fn exec_tool(
             .await
             .unwrap_or_else(|_| "Failed to list files".to_string())
         }
-        "repo_map" | "outline" | "read_file" | "search_code" | "ast" | "verify" | "symbol_edit" | "edit_file" | "apply_patch"
+        "repo_map" | "outline" | "read_file" | "search_code" | "xref" | "git" | "explore" | "undo" | "ast" | "verify" | "symbol_edit" | "edit_file" | "apply_patch"
         | "replace_text"
             if name != "edit_file" || args.get("old_text").and_then(|v| v.as_str()).is_none() =>
         {
             let (op, a) = match name {
                 "repo_map" => ("map", args.clone()),
                 "outline" => ("outline", args.clone()),
-                "search_code" => ("search", json!({ "query": args["query"], "glob": args["glob"] })),
+                "search_code" => ("search", args.clone()),
+                "xref" => ("xref", args.clone()),
+                "git" => ("git", args.clone()),
+                "explore" => ("explore", args.clone()),
+                "undo" => ("undo", args.clone()),
                 "ast" => ("ast", args.clone()),
-                "verify" => ("check", json!({ "cmd": args["command"] })),
+                "verify" => ("check", args.clone()),
                 "symbol_edit" => (
                     "symbol",
                     json!({ "path": args["path"], "symbol": args["symbol"], "mode": args["mode"], "new_code": args["new_code"] }),
                 ),
                 "edit_file" => ("edit", args.clone()),
-                "apply_patch" => ("apply", json!({ "patch": args["patch"], "dry_run": args["dry_run"] })),
+                "apply_patch" => ("apply", args.clone()),
                 "replace_text" => ("replace", args.clone()),
                 _ => {
-                    // read_file: one file (range/symbol) or `specs: ["a.rs:10..30", "b.rs:Foo"]`
+                    // read_file: one file (range/symbol/fold) or `specs: ["a.rs:10..30", "b.rs?outline"]`
                     if args.get("specs").and_then(|v| v.as_array()).is_some_and(|l| !l.is_empty()) {
-                        ("view", json!({ "specs": args["specs"] }))
+                        ("view", json!({ "specs": args["specs"], "fold": args["fold"] }))
                     } else {
                         let target = if let Some(sym) = args.get("symbol").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                             Some(sym.to_string())
@@ -399,7 +494,7 @@ async fn exec_tool(
                                 (s, e) => Some(format!("{}..{}", s.unwrap_or(1), e.map(|e| e.to_string()).unwrap_or_default())),
                             }
                         };
-                        ("view", json!({ "path": args["path"], "target": target }))
+                        ("view", json!({ "path": args["path"], "target": target, "fold": args["fold"] }))
                     }
                 }
             };
@@ -408,9 +503,9 @@ async fn exec_tool(
             let res = tokio::task::spawn_blocking(move || crate::code_intel::run_op_string(&ws_owned, &op_owned, &a))
                 .await
                 .unwrap_or_else(|_| "Error: tool crashed".to_string());
-            if matches!(name, "edit_file" | "symbol_edit" | "ast" | "apply_patch" | "replace_text") && !res.starts_with("Error") {
+            if matches!(name, "edit_file" | "symbol_edit" | "ast" | "apply_patch" | "replace_text" | "undo") && !res.starts_with("Error") {
                 let touched = args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                state.notify_fs_changed(vec![if touched.is_empty() { "ast".to_string() } else { touched }]);
+                state.notify_fs_changed(vec![if touched.is_empty() { name.to_string() } else { touched }]);
             }
             res
         }

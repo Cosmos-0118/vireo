@@ -230,6 +230,7 @@ pub fn create(ws: &Path, path: &str, content: &str, force: bool, cwd: Option<&Pa
 
 // --------------------------------- ast-grep ---------------------------------------------------
 
+#[allow(dead_code)]
 pub fn ast(
     ws: &Path,
     pattern: &str,

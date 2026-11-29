@@ -291,6 +291,7 @@ fn render_list(ws: &Path, out: &mut String, list: &[&Diag], cap: usize, changed:
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn render_diags(ws: &Path, diags: &[Diag], label: &str, secs: f64, show_warnings: bool) -> String {
     render_diags_focused(ws, diags, label, secs, show_warnings, false)
 }

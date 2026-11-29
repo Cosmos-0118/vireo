@@ -214,6 +214,7 @@ fn compute_folds(rel: &str, doc: &Doc, from: usize, to: usize) -> Vec<(usize, us
     folds
 }
 
+#[allow(dead_code)]
 pub fn view(ws: &Path, path: &str, target: Option<&str>, cwd: Option<&Path>) -> Result<String, String> {
     view_with_opts(ws, path, target, cwd, ViewOpts::default())
 }
@@ -364,6 +365,7 @@ pub fn split_view_spec(spec: &str) -> (&str, Option<&str>) {
     (&s[..idx], Some(after))
 }
 
+#[allow(dead_code)]
 pub fn view_many(ws: &Path, specs: &[String], cwd: Option<&Path>) -> Result<String, String> {
     view_many_with_opts(ws, specs, cwd, ViewOpts::default())
 }

@@ -731,6 +731,7 @@ fn plan_update(
 }
 
 /// Apply a V4A patch (with hashline-anchored hunks) atomically.
+#[allow(dead_code)]
 pub fn apply_patch(
     ws: &Path,
     patch: &str,
