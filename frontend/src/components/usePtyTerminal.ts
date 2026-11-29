@@ -252,6 +252,7 @@ export function usePtyTerminal(
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    host.dataset.ptyTerminal = 'true';
     let disposed = false;
     let teardown: (() => void) | null = null;
     const opts = optsRef.current;
@@ -724,6 +725,7 @@ export function usePtyTerminal(
     return () => {
       disposed = true;
       teardown?.();
+      delete host.dataset.ptyTerminal;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [options.sessionKey, engine]);

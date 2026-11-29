@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { matchesAction } from '../keybindings';
+import { isTerminalEvent, matchesAction } from '../keybindings';
 import {
   AlertTriangle,
   ChevronDown,
@@ -119,9 +119,13 @@ export const RunMenu: React.FC<RunMenuProps> = ({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!matchesAction(e, 'runPrimary')) return;
-      e.preventDefault();
       // F5 must never reload the app; only run when there is a task and the terminal isn't focused (htop etc.).
-      if (!primary || (e.target as HTMLElement | null)?.closest?.('.xterm')) return;
+      if (isTerminalEvent(e)) {
+        if (e.key === 'F5') e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      if (!primary) return;
       onRun(primary);
     };
     window.addEventListener('keydown', onKey);

@@ -42,6 +42,8 @@ export interface ActionDef {
   default: string;
   /** Extra built-in bindings that always work and cannot be edited (layout / numpad variants). */
   alts?: string[];
+  /** Whether this shortcut still fires while a PTY terminal has focus (on non-Mac, or via Ctrl on Mac). */
+  allowInTerminal?: boolean;
 }
 
 export const GROUP_ORDER: ShortcutGroup[] = ['File', 'General', 'View', 'Sidebar', 'Tabs', 'Zoom'];
@@ -57,8 +59,8 @@ export const ACTIONS: ActionDef[] = [
   { id: 'runPrimary', label: 'Run primary task (restarts if running)', group: 'General', default: 'F5' },
   // View
   { id: 'toggleSidebar', label: 'Toggle Sidebar', group: 'View', default: 'Mod+B' },
-  { id: 'toggleTerminal', label: 'Toggle Terminal', group: 'View', default: 'Mod+`' },
-  { id: 'newTerminal', label: 'New Terminal', group: 'View', default: 'Mod+Shift+`' },
+  { id: 'toggleTerminal', label: 'Toggle Terminal', group: 'View', default: 'Mod+`', allowInTerminal: true },
+  { id: 'newTerminal', label: 'New Terminal', group: 'View', default: 'Mod+Shift+`', allowInTerminal: true },
   { id: 'toggleAgent', label: 'Toggle Agent Panel', group: 'View', default: 'Mod+Shift+A' },
   // Sidebar views
   { id: 'showExplorer', label: 'Show File Explorer', group: 'Sidebar', default: 'Mod+Shift+E' },
@@ -73,9 +75,9 @@ export const ACTIONS: ActionDef[] = [
   { id: 'nextTab', label: 'Next Tab', group: 'Tabs', default: 'Mod+Tab', alts: ['Mod+PageDown'] },
   { id: 'prevTab', label: 'Previous Tab', group: 'Tabs', default: 'Mod+Shift+Tab', alts: ['Mod+PageUp'] },
   // Zoom
-  { id: 'zoomIn', label: 'Zoom In', group: 'Zoom', default: 'Mod+=', alts: ['Mod+Shift+=', 'Mod+NumAdd'] },
-  { id: 'zoomOut', label: 'Zoom Out', group: 'Zoom', default: 'Mod+-', alts: ['Mod+Shift+-', 'Mod+NumSub'] },
-  { id: 'zoomReset', label: 'Reset Zoom', group: 'Zoom', default: 'Mod+0', alts: ['Mod+Num0'] },
+  { id: 'zoomIn', label: 'Zoom In', group: 'Zoom', default: 'Mod+=', alts: ['Mod+Shift+=', 'Mod+NumAdd'], allowInTerminal: true },
+  { id: 'zoomOut', label: 'Zoom Out', group: 'Zoom', default: 'Mod+-', alts: ['Mod+Shift+-', 'Mod+NumSub'], allowInTerminal: true },
+  { id: 'zoomReset', label: 'Reset Zoom', group: 'Zoom', default: 'Mod+0', alts: ['Mod+Num0'], allowInTerminal: true },
 ];
 
 const ACTION_BY_ID = new Map(ACTIONS.map((a) => [a.id, a]));
@@ -386,4 +388,23 @@ export function tabSlotFromEvent(e: KeyboardEvent): number | null {
 
 export function matchesAction(e: KeyboardEvent, id: ActionId): boolean {
   return findAction(e)?.id === id;
+}
+
+/** True when the keyboard event targets a focused PTY terminal (xterm.js or ghostty-web). */
+export function isTerminalEvent(e: KeyboardEvent): boolean {
+  const el = e.target instanceof Element ? e.target : document.activeElement;
+  return !!el?.closest?.('[data-pty-terminal], .xterm');
+}
+
+/**
+ * Whether an app shortcut may intercept a keydown while a PTY terminal has focus.
+ * Ctrl/Alt/Fn combos belong to shells and CLI agents (Ctrl+S, Ctrl+O, Ctrl+B, Ctrl+P,
+ * Ctrl+W, Ctrl+_, Alt+1..9, F5, …); only terminal controls, zoom, and macOS Cmd shortcuts
+ * (which terminals never receive) bypass the terminal.
+ */
+export function canRunInTerminal(e: KeyboardEvent, def: ActionDef): boolean {
+  if (IS_MAC && e.metaKey && !e.ctrlKey) return true;
+  // Ctrl+_ (Ctrl+Shift+- on US layouts) is terminal/readline/agent undo, not zoom out.
+  if (e.ctrlKey && !e.metaKey && e.key === '_') return false;
+  return !!def.allowInTerminal;
 }

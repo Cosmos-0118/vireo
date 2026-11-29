@@ -26,6 +26,7 @@ import {
 import { getLanguageSupport, highlightLines, loadLanguageForPath, type TokenSpan } from '../syntax';
 import type { LiteTheme } from '../themes';
 import type { GitDiffRes, GitFileStatus } from '../types';
+import { isTerminalEvent } from '../keybindings';
 
 export interface DiffCommitContext {
   mode: 'commit' | 'compare';
@@ -1155,7 +1156,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
   totalHunksRef.current = totalHunks;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'F7' && totalHunksRef.current > 0) {
+      if (e.key === 'F7' && totalHunksRef.current > 0 && !isTerminalEvent(e)) {
         e.preventDefault();
         jumpHunkRef.current(e.shiftKey ? -1 : 1);
       }

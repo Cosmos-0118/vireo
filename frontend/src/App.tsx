@@ -37,7 +37,16 @@ import {
 } from 'lucide-react';
 import { diffLines } from 'diff';
 import { AgentSettingsProvider } from './agentSettings';
-import { findAction, shortcutLabel, tabSlotFromEvent, withShortcut, useKeybindings, type ActionId } from './keybindings';
+import {
+  canRunInTerminal,
+  findAction,
+  isTerminalEvent,
+  shortcutLabel,
+  tabSlotFromEvent,
+  withShortcut,
+  useKeybindings,
+  type ActionId,
+} from './keybindings';
 import { api, wsUrl } from './api';
 import type { AskpassPrompt } from './api';
 import { AskpassDialog } from './components/AskpassDialog';
@@ -1114,18 +1123,21 @@ export function App() {
   // Global keyboard shortcuts (bindings come from ./keybindings; handlers are in `actionsRef`).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const slot = tabSlotFromEvent(e);
-      if (slot !== null) {
-        const list = tabsRef.current;
-        if (list.length === 0) return;
-        e.preventDefault();
-        e.stopPropagation();
-        setActiveTabId(list[slot === 8 ? list.length - 1 : Math.min(slot, list.length - 1)].id);
-        return;
+      const inTerminal = isTerminalEvent(e);
+      if (!inTerminal) {
+        const slot = tabSlotFromEvent(e);
+        if (slot !== null) {
+          const list = tabsRef.current;
+          if (list.length === 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setActiveTabId(list[slot === 8 ? list.length - 1 : Math.min(slot, list.length - 1)].id);
+          return;
+        }
       }
       const def = findAction(e);
       if (!def) return;
-      // Like VS Code, app shortcuts also work while the terminal has focus.
+      if (inTerminal && !canRunInTerminal(e, def)) return;
       const run = actionsRef.current[def.id];
       if (!run) return;
       e.preventDefault();
