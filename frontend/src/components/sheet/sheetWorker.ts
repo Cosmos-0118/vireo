@@ -499,6 +499,8 @@ function parseCsv(id: number, src: string, delim: string) {
 }
 
 ctx.onmessage = async (ev: MessageEvent<WorkerIn>) => {
+  // A dedicated worker only hears its owner (origin is ''); reject anything else defensively.
+  if (ev.origin !== '' && ev.origin !== ctx.location.origin) return;
   const m = ev.data;
   try {
     if (m.type === 'open') await openBook(m.url, m.size);

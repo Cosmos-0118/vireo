@@ -86,7 +86,7 @@ const attrRes = new Map<string, RegExp>();
 export function attr(attrs: string, name: string): string | null {
   let re = attrRes.get(name);
   if (!re) {
-    re = new RegExp(`(?:^|\\s)${name.replace(/[.:]/g, '\\$&')}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
+    re = new RegExp(`(?:^|\\s)${name.replace(/[\\.:]/g, '\\$&')}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
     attrRes.set(name, re);
   }
   const m = re.exec(attrs);

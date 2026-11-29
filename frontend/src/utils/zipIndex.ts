@@ -15,8 +15,20 @@ const MAX_CD = 64 * 1024 * 1024;
 const MAX_ENTRIES = 200_000;
 export const ZIP_METHODS: Record<number, string> = { 0: 'Stored', 8: 'Deflate', 9: 'Deflate64', 12: 'BZip2', 14: 'LZMA', 93: 'Zstd', 95: 'XZ', 99: 'AES' };
 
+/**
+ * Archives are only ever fetched from this app's own origin (the raw-file endpoint). Anything else —
+ * another host, a non-http(s) scheme — is rejected, and the request is rebuilt on the trusted origin.
+ */
+function sameOriginUrl(url: string): string {
+  const u = new URL(url, location.href);
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.origin !== location.origin) {
+    throw new Error('Refusing to fetch an archive from another origin');
+  }
+  return location.origin + u.pathname + u.search;
+}
+
 async function readRange(url: string, start: number, end: number, signal: AbortSignal): Promise<DataView> {
-  const r = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+  const r = await fetch(sameOriginUrl(url), { headers: { Range: `bytes=${start}-${end}` }, signal });
   if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
   return new DataView(await r.arrayBuffer());
 }
@@ -107,7 +119,7 @@ export async function openEntry(url: string, e: ZipEntry, signal: AbortSignal): 
   if (h.getUint32(0, true) !== 0x04034b50) throw new Error(`Corrupt archive entry: ${e.name}`);
   if (!e.csize) return new Blob([]).stream();
   const start = e.offset + 30 + h.getUint16(26, true) + h.getUint16(28, true);
-  const r = await fetch(url, { headers: { Range: `bytes=${start}-${start + e.csize - 1}` }, signal });
+  const r = await fetch(sameOriginUrl(url), { headers: { Range: `bytes=${start}-${start + e.csize - 1}` }, signal });
   if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} reading ${e.name}`);
   if (e.method === 0) return r.body;
   if (e.method === 8) return r.body.pipeThrough(new DecompressionStream('deflate-raw'));
