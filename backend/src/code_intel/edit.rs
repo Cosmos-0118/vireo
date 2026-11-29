@@ -5,12 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use super::patch::{apply_patch, closest_hint, seek_lines, sibling_eol};
-use super::doc::{line_hash, parse_anchor_in_doc, read_doc_smart, splice, syntax_note, text_to_lines, Doc};
+use super::patch::{apply_ops, apply_patch_opts, closest_hint, seek_lines, sibling_eol};
+use super::patch_parse::{parse_edge, AnchorKind, FileOp, Hunk};
+use super::doc::{line_hash, parse_anchor_raw_in_doc, read_doc_smart, splice, syntax_note, text_to_lines, Doc};
 use super::symbols::{find_symbol, lang_for, symbols, syntax_errors, Lang};
-use super::util::{command, rel_of, resolve_existing, resolve_new_file, run_capture, with_note};
+use super::util::{command, invalidate_entries_cache, rel_of, resolve_existing, resolve_new_file, run_capture, with_note};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_edit(
+    ws: &Path,
     full: &Path,
     rel: &str,
     doc: &Doc,
@@ -20,12 +23,23 @@ pub(crate) fn finish_edit(
     summary: String,
 ) -> Result<String, String> {
     let text = doc.to_text();
-    let old_text = std::fs::read_to_string(full).ok();
+    let old_bytes = std::fs::read(full).ok();
+    let old_text = old_bytes.as_ref().and_then(|b| std::str::from_utf8(b).ok()).map(str::to_string);
     std::fs::write(full, text.as_bytes()).map_err(|e| format!("cannot write {rel}: {e}"))?;
     if let Some(old) = old_text {
         // Remember how rows moved, so anchors printed before this edit still resolve exactly.
         super::journal::record(full, &old, &text, None);
     }
+    super::journal::record_undo(
+        ws,
+        format!("edit {rel}"),
+        vec![super::journal::UndoEntry {
+            full: full.to_path_buf(),
+            rel: rel.to_string(),
+            before: old_bytes,
+            after: Some(text.as_bytes().to_vec()),
+        }],
+    );
     let mut msg = summary;
     if let Some((a, b)) = new_range {
         msg.push_str(&if a == b {
@@ -86,10 +100,12 @@ pub fn hashline_edit(
     cwd: Option<&Path>,
 ) -> Result<String, String> {
     let (full, rel, doc, note) = read_doc_smart(ws, path, cwd)?;
-    hashline_edit_doc(full, rel, doc, op, start, end, new_text).map(|out| with_note(note, out))
+    hashline_edit_doc(ws, full, rel, doc, op, start, end, new_text).map(|out| with_note(note, out))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hashline_edit_doc(
+    ws: &Path,
     full: PathBuf,
     rel: String,
     mut doc: Doc,
@@ -102,13 +118,12 @@ fn hashline_edit_doc(
     let (start, end) = (start.as_str(), end.as_deref());
     let lang = lang_for(&rel);
     let before = syntax_errors(lang, &doc.to_text());
-    let s = parse_anchor_in_doc(&doc, &rel, start)?;
+    let s = parse_anchor_raw_in_doc(&doc, &rel, start)?;
     let e = match end {
-        Some(e) if !e.trim().is_empty() => parse_anchor_in_doc(&doc, &rel, e)?,
+        Some(e) if !e.trim().is_empty() => parse_anchor_raw_in_doc(&doc, &rel, e)?,
         _ => s.clone(),
     };
-    let hint = super::doc::anchor_snippet(start);
-    let (r0, r1) = super::journal::locate_at(&full, &doc, &rel, &s, &e, hint)?;
+    let (r0, r1) = super::journal::locate_any(&full, &doc, &rel, &s, &e)?;
     let new_lines = text_to_lines(new_text);
     match op {
         "replace" | "" => {
@@ -135,11 +150,12 @@ fn hashline_edit_doc(
                 format!("Edited {rel} lines {}..{} (+{k} -{removed}).", r0 + 1, r1 + 1)
             };
             let nr = if k > 0 { Some((r0, r0 + k - 1)) } else { None };
-            finish_edit(&full, &rel, &doc, lang, before, nr, summary)
+            finish_edit(ws, &full, &rel, &doc, lang, before, nr, summary)
         }
         "delete" => {
             splice(&mut doc, r0, r1 - r0 + 1, Vec::new());
             finish_edit(
+                ws,
                 &full,
                 &rel,
                 &doc,
@@ -157,6 +173,7 @@ fn hashline_edit_doc(
             let k = new_lines.len();
             splice(&mut doc, at, 0, new_lines);
             finish_edit(
+                ws,
                 &full,
                 &rel,
                 &doc,
@@ -176,6 +193,7 @@ pub fn create(ws: &Path, path: &str, content: &str, force: bool, cwd: Option<&Pa
     if full.exists() && !force {
         return Err(format!("{rel} already exists (use edit, or force to overwrite)"));
     }
+    let before_bytes = std::fs::read(&full).ok();
     if let Some(parent) = full.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -190,6 +208,17 @@ pub fn create(ws: &Path, path: &str, content: &str, force: bool, cwd: Option<&Pa
         content
     };
     std::fs::write(&full, content.as_bytes()).map_err(|e| format!("cannot write {rel}: {e}"))?;
+    invalidate_entries_cache();
+    super::journal::record_undo(
+        ws,
+        format!("create {rel}"),
+        vec![super::journal::UndoEntry {
+            full: full.clone(),
+            rel: rel.clone(),
+            before: before_bytes,
+            after: Some(content.as_bytes().to_vec()),
+        }],
+    );
     let mut msg = format!("Created {rel} ({} bytes{}).", content.len(), if crlf { ", CRLF like its neighbours" } else { "" });
     if let Some(errs) = syntax_errors(lang_for(&rel), content) {
         if let Some((row, m)) = errs.first() {
@@ -210,13 +239,28 @@ pub fn ast(
     dry_run: bool,
     cwd: Option<&Path>,
 ) -> Result<String, String> {
+    ast_with_filters(ws, pattern, lang, path, rewrite, dry_run, cwd, &super::astgrep::AstFilters::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ast_with_filters(
+    ws: &Path,
+    pattern: &str,
+    lang: Option<&str>,
+    path: Option<&str>,
+    rewrite: Option<&str>,
+    dry_run: bool,
+    cwd: Option<&Path>,
+    filters: &super::astgrep::AstFilters<'_>,
+) -> Result<String, String> {
     let (target, note) = match path.filter(|p| !p.trim().is_empty()) {
         Some(p) => resolve_existing(ws, cwd, p, true, true)?,
         None => (ws.to_path_buf(), None),
     };
-    ast_at(ws, pattern, lang, target, rewrite, dry_run).map(|out| with_note(note, out))
+    ast_at(ws, pattern, lang, target, rewrite, dry_run, cwd, filters).map(|out| with_note(note, out))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ast_at(
     ws: &Path,
     pattern: &str,
@@ -224,42 +268,68 @@ fn ast_at(
     target: PathBuf,
     rewrite: Option<&str>,
     dry_run: bool,
+    cwd: Option<&Path>,
+    filters: &super::astgrep::AstFilters<'_>,
 ) -> Result<String, String> {
-    if pattern.trim().is_empty() {
+    if pattern.trim().is_empty() && filters.kind.is_none_or(|k| k.trim().is_empty()) {
         return Err("empty pattern".into());
     }
+    let has_filters = filters.inside.is_some() || filters.has.is_some() || filters.not.is_some() || filters.kind.is_some();
     let Some(langs) = super::astgrep::builtin_langs(lang) else {
+        if has_filters {
+            return Err(format!("structural filters (`inside`/`has`/`not`/`kind`) require a built-in language; '{}' is not built in", lang.unwrap_or("?")));
+        }
         // Not one of the built-in grammars: defer to an installed ast-grep CLI.
         return ast_cli(ws, &rel_of(ws, &target), pattern, lang, rewrite, dry_run);
     };
-    // A dry run only reports what would change, so never write.
-    let apply = rewrite.filter(|_| !dry_run);
-    let out = super::astgrep::run(ws, &target, &langs, pattern, apply)?;
-    if out.matches.is_empty() && lang.is_none_or(|l| l.trim().is_empty()) && cli_available() {
+    let stage_only = dry_run && rewrite.is_some();
+    let out = super::astgrep::run(ws, &target, &langs, pattern, rewrite, filters, stage_only)?;
+    if out.matches.is_empty() && !has_filters && lang.is_none_or(|l| l.trim().is_empty()) && cli_available() {
         // No hit in the built-in languages; other languages may still match via the CLI.
         return ast_cli(ws, &rel_of(ws, &target), pattern, lang, rewrite, dry_run);
     }
-    if apply.is_some() && !out.rewritten.is_empty() {
+    if rewrite.is_some() && !dry_run && !out.rewritten.is_empty() {
         return Ok(rewrite_report(ws, &out.rewritten, out.rewritten.iter().map(|r| r.1).sum()));
     }
-    Ok(match_report(&out.matches, dry_run && rewrite.is_some()))
+    let staged_id = if stage_only && !out.staged_ops.is_empty() {
+        Some(super::patch::stage_ops(cwd, out.staged_ops))
+    } else {
+        None
+    };
+    Ok(match_report(&out.matches, stage_only, staged_id.as_deref()))
 }
 
-fn match_report(matches: &[(String, usize, String)], dry_run: bool) -> String {
+fn match_report(matches: &[(String, usize, String)], dry_run: bool, staged_id: Option<&str>) -> String {
     if matches.is_empty() {
         return "No matches.".into();
     }
+    let budget = super::util::output_budget();
     let mut res = if dry_run {
         format!("{} match(es) (dry run, nothing written):\n", matches.len())
     } else {
         format!("{} match(es):\n", matches.len())
     };
-    for (f, l, t) in matches.iter().take(60) {
-        let shown: String = t.trim().chars().take(160).collect();
-        res.push_str(&format!("{f}:{l}#{}| {shown}\n", line_hash(t)));
+    let mut shown = 0usize;
+    for (idx, (f, l, t)) in matches.iter().take(60).enumerate() {
+        let shown_txt: String = t.trim().chars().take(160).collect();
+        let line = if staged_id.is_some() {
+            format!("[#{}] {f}:{l}#{}| {shown_txt}\n", idx + 1, line_hash(t))
+        } else {
+            format!("{f}:{l}#{}| {shown_txt}\n", line_hash(t))
+        };
+        if shown > 0 && res.len() + line.len() + 200 > budget {
+            break;
+        }
+        res.push_str(&line);
+        shown += 1;
     }
-    if matches.len() > 60 {
-        res.push_str(&format!("…[{} more]\n", matches.len() - 60));
+    if matches.len() > shown {
+        res.push_str(&format!("…[{} more]\n", matches.len() - shown));
+    }
+    if let Some(pid) = staged_id {
+        res.push_str(&format!(
+            "Staged rewrite as patch_id \"{pid}\". Apply all with: apply {{\"patch_id\": \"{pid}\"}} (or skip matches with: apply {{\"patch_id\": \"{pid}\", \"drop\": [1]}})\n"
+        ));
     }
     res
 }
@@ -361,7 +431,7 @@ fn ast_cli(
         matches.push((file, line, first));
     }
     if matches.is_empty() || rewrite.is_none() || dry_run {
-        return Ok(match_report(&matches, dry_run && rewrite.is_some()));
+        return Ok(match_report(&matches, dry_run && rewrite.is_some(), None));
     }
     let applied = run_capture(build(false, true), Duration::from_secs(120))?;
     if applied.code != 0 {
@@ -472,14 +542,6 @@ fn resolve_old_text(doc: &Doc, old: &str, new: &str, lo: usize, hi: usize) -> Ol
     }
 }
 
-fn push_plus(patch: &mut String, lines: impl IntoIterator<Item = impl AsRef<str>>) {
-    for l in lines {
-        patch.push('+');
-        patch.push_str(l.as_ref());
-        patch.push('\n');
-    }
-}
-
 /// `edit {old_text, new_text}` matched more than once: say where, so the retry can scope it.
 pub(crate) fn with_match_anchors(ws: &Path, path: &str, cwd: Option<&Path>, old: &str, err: String) -> String {
     if !err.starts_with("expected 1 occurrence(s), found") {
@@ -505,7 +567,12 @@ fn many_hint(doc: &Doc, rows: &[usize]) -> String {
 
 /// `edit {path, patch}`: a patch given without the `*** Update File:` envelope is wrapped for `path`.
 /// Hunks may use plain line numbers and need no `+` prefix (see `apply`).
+#[allow(dead_code)]
 pub fn patch_edit(ws: &Path, path: &str, patch: &str, cwd: Option<&Path>) -> Result<String, String> {
+    patch_edit_opts(ws, path, patch, cwd, false)
+}
+
+pub fn patch_edit_opts(ws: &Path, path: &str, patch: &str, cwd: Option<&Path>, partial: bool) -> Result<String, String> {
     let has_envelope = patch.lines().any(|l| {
         let t = l.trim_start();
         t.starts_with("*** Begin Patch")
@@ -520,94 +587,146 @@ pub fn patch_edit(ws: &Path, path: &str, patch: &str, cwd: Option<&Path>) -> Res
     } else {
         format!("*** Begin Patch\n*** Update File: {}\n{}\n*** End Patch\n", path.trim(), patch.trim_end_matches('\n'))
     };
-    apply_patch(ws, &full, cwd, false)
+    apply_patch_opts(ws, &full, cwd, false, partial)
 }
 
-/// Several edits in a single atomic call, built on the `apply` patch path. Every anchor refers to
-/// the file as it is now (not after earlier entries). Each entry picks its target one of three ways
-/// (`start`/`at` anchors, `old_text` exact text, or `symbol` name) and may carry its own `path`, so
-/// one call can edit several files; `path` is the default for entries without one. `old_text` may be
-/// part of a line and may be scoped by a `start` range or a `symbol`.
+/// Several edits in a single atomic call, lowered directly into `FileOp` structs (no V4A string
+/// round-trip) so every entry is validated in one pass and valid entries stage under a `patch_id`
+/// if any entry fails. Every anchor refers to the file as it is now.
 pub fn edit_batch(ws: &Path, path: &str, edits: &[serde_json::Value], cwd: Option<&Path>) -> Result<String, String> {
+    edit_batch_opts(ws, path, edits, cwd, false)
+}
+
+pub fn edit_batch_opts(
+    ws: &Path,
+    path: &str,
+    edits: &[serde_json::Value],
+    cwd: Option<&Path>,
+    partial: bool,
+) -> Result<String, String> {
     if edits.is_empty() {
         return Err("`edits` is empty".into());
     }
     let edits: Vec<Value> = edits.iter().map(canon_edit).collect();
-    // Group entries per file (first-appearance order) so each file is one `Update File` section.
+    // Group entries per file (first-appearance order) so each file is one `FileOp::Update`.
     let mut files: Vec<(String, Vec<(usize, &serde_json::Value)>)> = Vec::new();
+    let mut missing_path_errs: Vec<String> = Vec::new();
     for (i, e) in edits.iter().enumerate() {
         let p = e.get("path").and_then(|v| v.as_str()).filter(|p| !p.trim().is_empty()).unwrap_or(path).trim();
         if p.is_empty() {
-            return Err(format!("edits[{}]: missing `path` (pass it per edit or once at the top)", i + 1));
+            missing_path_errs.push(format!("edits[{}]: missing `path` (pass it per edit or once at the top)", i + 1));
+            continue;
         }
         match files.iter_mut().find(|(f, _)| f == p) {
             Some((_, list)) => list.push((i + 1, e)),
             None => files.push((p.to_string(), vec![(i + 1, e)])),
         }
     }
+    if !missing_path_errs.is_empty() {
+        return Err(missing_path_errs.join("\n"));
+    }
+
     const NEW_KEYS: [&str; 5] = ["new_text", "new_string", "newString", "content", "text"];
     const OLD_KEYS: [&str; 4] = ["old_text", "old_string", "oldString", "old"];
-    let mut patch = String::from("*** Begin Patch\n");
+    let to_lines = |text: &str| -> Vec<String> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text.replace("\r\n", "\n")
+            .trim_end_matches('\n')
+            .split('\n')
+            .map(str::to_string)
+            .collect()
+    };
+
+    let mut ops: Vec<FileOp> = Vec::with_capacity(files.len());
     for (file, list) in &files {
-        patch.push_str(&format!("*** Update File: {file}\n"));
-        // The file as it is now, for `old_text` entries (unreadable: the patch engine says why).
         let loaded = read_doc_smart(ws, file, cwd).ok();
         let written: Vec<(usize, &str)> = list
             .iter()
             .filter_map(|(n, e)| NEW_KEYS.iter().find_map(|k| e.get(*k).and_then(|v| v.as_str())).map(|t| (*n, t)))
             .collect();
-        for (n, e) in list {
-            let n = *n;
+        let mut hunks: Vec<Hunk> = Vec::with_capacity(list.len());
+        for &(n, e) in list {
             let get = |ks: &[&str]| ks.iter().find_map(|k| e.get(*k).and_then(|v| v.as_str()));
             let text = get(&NEW_KEYS).unwrap_or("");
-            let body = |patch: &mut String| {
-                push_plus(patch, text.replace("\r\n", "\n").trim_end_matches('\n').split('\n'));
-            };
             let op = get(&["op"]).unwrap_or("replace");
+            let invalid = |reason: String| Hunk::Invalid { header: format!("edits[{n}]"), reason };
+
             // `old_text`: exact text replaced with `new_text`, no anchors; `start`/`symbol` beside it
             // only narrow where it is searched.
             if let Some(old) = get(&OLD_KEYS) {
                 if old.trim().is_empty() {
-                    return Err(format!("edits[{n}]: old_text is empty"));
+                    hunks.push(invalid(format!("edits[{n}]: old_text is empty")));
+                    continue;
                 }
                 if let Some((full, rel, doc)) = loaded.as_ref().map(|(full, rel, doc, _)| (full, rel, doc)).filter(|(_, _, d)| !d.lines.is_empty()) {
                     let all = (0, doc.lines.len() - 1);
-                    let (lo, hi, scope) = if let Some(st) = get(&["start"]) {
+                    let scoped: Result<(usize, usize, String), String> = if let Some(st) = get(&["start"]) {
                         let (a, b) = split_range(st, get(&["end"]));
-                        let s = parse_anchor_in_doc(doc, rel, &a).map_err(|e| format!("edits[{n}]: {e}"))?;
-                        let en = match &b {
-                            Some(b) => parse_anchor_in_doc(doc, rel, b).map_err(|e| format!("edits[{n}]: {e}"))?,
-                            None => s.clone(),
-                        };
-                        let (r0, r1) = super::journal::locate_at(full, doc, rel, &s, &en, super::doc::anchor_snippet(&a))
-                            .map_err(|e| format!("edits[{n}]: {e}"))?;
-                        (r0, r1, format!(" within lines {}..{}", r0 + 1, r1 + 1))
+                        parse_anchor_raw_in_doc(doc, rel, &a).and_then(|s| {
+                            let en = match &b {
+                                Some(b) => parse_anchor_raw_in_doc(doc, rel, b)?,
+                                None => s.clone(),
+                            };
+                            super::journal::locate_any(full, doc, rel, &s, &en)
+                                .map(|(r0, r1)| (r0, r1, format!(" within lines {}..{}", r0 + 1, r1 + 1)))
+                        })
                     } else if let Some(sym) = get(&["symbol"]) {
-                        let lang = lang_for(rel).filter(|l| *l != Lang::Json).ok_or_else(|| format!("edits[{n}]: no symbol support for {rel}"))?;
-                        let syms = symbols(lang, &doc.to_text());
-                        let s = find_symbol(&syms, sym).map_err(|e| format!("edits[{n}]: {e}"))?;
-                        (s.start, s.end, format!(" within symbol {}", sym.trim()))
+                        lang_for(rel)
+                            .filter(|l| *l != Lang::Json)
+                            .ok_or_else(|| format!("no symbol support for {rel}"))
+                            .and_then(|lang| {
+                                let syms = symbols(lang, &doc.to_text());
+                                find_symbol(&syms, sym)
+                                    .map(|s| (s.start, s.end, format!(" within symbol {}", sym.trim())))
+                            })
                     } else {
-                        (all.0, all.1, String::new())
+                        Ok((all.0, all.1, String::new()))
+                    };
+                    let (lo, hi, scope) = match scoped {
+                        Ok(x) => x,
+                        Err(err) => {
+                            hunks.push(invalid(format!("edits[{n}]: {err}")));
+                            continue;
+                        }
                     };
                     match resolve_old_text(doc, old, text, lo, hi) {
                         OldHit::One { r0, r1, lines } => {
+                            let s_anc = (r0 + 1, line_hash(&doc.lines[r0]), None);
+                            let e_anc = (r1 + 1, line_hash(&doc.lines[r1]), None);
                             let range = if r0 == r1 { doc.anchor(r0) } else { format!("{}..{}", doc.anchor(r0), doc.anchor(r1)) };
                             if lines.is_empty() {
-                                patch.push_str(&format!("@@ delete {range}\n"));
+                                hunks.push(Hunk::Anchored {
+                                    kind: AnchorKind::Delete,
+                                    start: s_anc,
+                                    end: e_anc,
+                                    new: Vec::new(),
+                                    header: format!("@@ delete {range}"),
+                                });
                             } else {
-                                patch.push_str(&format!("@@ {range}\n"));
-                                push_plus(&mut patch, &lines);
+                                hunks.push(Hunk::Anchored {
+                                    kind: AnchorKind::Replace,
+                                    start: s_anc,
+                                    end: e_anc,
+                                    new: lines,
+                                    header: format!("@@ {range}"),
+                                });
                             }
                             continue;
                         }
                         OldHit::Many(rows) => {
-                            return Err(format!("edits[{n}]: old_text occurs {} times{scope} in {file}. {}", rows.len(), many_hint(doc, &rows)));
+                            hunks.push(invalid(format!(
+                                "edits[{n}]: old_text occurs {} times{scope} in {file}. {}",
+                                rows.len(),
+                                many_hint(doc, &rows)
+                            )));
+                            continue;
                         }
                         OldHit::None => {}
                     }
                     // No exact hit: a whole-line match that ignores indentation is still fine (the
-                    // patch engine re-indents `new_text`); otherwise fail here with a precise reason.
+                    // patch engine re-indents `new_text`); otherwise record the precise error.
                     let old_lines: Vec<String> = old.replace("\r\n", "\n").trim_end_matches('\n').split('\n').map(str::to_string).collect();
                     let loose = if scope.is_empty() { seek_lines(&doc.lines, &old_lines, 0, false) } else { Ok(None) };
                     match loose {
@@ -619,87 +738,142 @@ pub fn edit_batch(ws: &Path, path: &str, edits: &[serde_json::Value], cwd: Optio
                                 .find(|(j, t)| *j < n && t.contains(needle))
                                 .map(|(j, _)| format!(" That text is written by edits[{j}]: every entry refers to the file as it is now, so merge the two into one edit."))
                                 .unwrap_or_default();
-                            return Err(format!(
+                            hunks.push(invalid(format!(
                                 "edits[{n}]: old_text not found{scope} in {file}.{overlap}{}",
                                 if scope.is_empty() { closest_hint(doc, &old_lines) } else { String::new() }
-                            ));
+                            )));
+                            continue;
                         }
-                        Err(e) => return Err(format!("edits[{n}]: old_text {e}")),
+                        Err(e) => {
+                            hunks.push(invalid(format!("edits[{n}]: old_text {e}")));
+                            continue;
+                        }
                     }
                 }
-                patch.push_str("@@\n");
-                for l in old.replace("\r\n", "\n").trim_end_matches('\n').split('\n') {
-                    patch.push('-');
-                    patch.push_str(l);
-                    patch.push('\n');
-                }
+                let mut body: Vec<(u8, String)> = old
+                    .replace("\r\n", "\n")
+                    .trim_end_matches('\n')
+                    .split('\n')
+                    .map(|l| (b'-', l.to_string()))
+                    .collect();
                 if !text.is_empty() {
-                    body(&mut patch);
+                    body.extend(to_lines(text).into_iter().map(|l| (b'+', l)));
                 }
+                hunks.push(Hunk::Context { ctx: None, body, eof: false, header: "@@".into() });
                 continue;
             }
+
             // `symbol`: a whole declaration by name, no anchors.
             if get(&["start"]).is_none() {
                 if let Some(sym) = get(&["symbol"]) {
-                    let head = match op {
-                        "replace" => "symbol",
-                        "delete" => "delete symbol",
-                        "insert_after" => "after symbol",
-                        "insert_before" => "before symbol",
-                        other => return Err(format!("edits[{n}]: unknown op `{other}` (replace, insert_after, insert_before, delete)")),
+                    let kind = match op {
+                        "replace" => AnchorKind::Replace,
+                        "delete" => AnchorKind::Delete,
+                        "insert_after" => AnchorKind::After,
+                        "insert_before" => AnchorKind::Before,
+                        other => {
+                            hunks.push(invalid(format!(
+                                "edits[{n}]: unknown op `{other}` (replace, insert_after, insert_before, delete)"
+                            )));
+                            continue;
+                        }
                     };
-                    if op != "delete" && text.is_empty() {
-                        return Err(format!("edits[{n}]: new_text is empty (use op `delete` to remove the symbol)"));
+                    if kind != AnchorKind::Delete && text.is_empty() {
+                        hunks.push(invalid(format!(
+                            "edits[{n}]: new_text is empty (use op `delete` to remove the symbol)"
+                        )));
+                        continue;
                     }
-                    patch.push_str(&format!("@@ {head} {}\n", sym.trim()));
-                    if op != "delete" {
-                        body(&mut patch);
-                    }
+                    let head = match kind {
+                        AnchorKind::Replace => "symbol",
+                        AnchorKind::Delete => "delete symbol",
+                        AnchorKind::After => "after symbol",
+                        AnchorKind::Before => "before symbol",
+                    };
+                    hunks.push(Hunk::Symbol {
+                        kind,
+                        name: sym.trim().to_string(),
+                        new: if kind == AnchorKind::Delete { Vec::new() } else { to_lines(text) },
+                        header: format!("@@ {head} {}", sym.trim()),
+                    });
                     continue;
                 }
             }
-            let start = get(&["start"]).ok_or_else(|| format!("edits[{n}]: needs `start`/`at` (anchor), `old_text`, or `symbol`"))?;
+
+            let Some(start) = get(&["start"]) else {
+                hunks.push(invalid(format!("edits[{n}]: needs `start`/`at` (anchor), `old_text`, or `symbol`")));
+                continue;
+            };
+            // `start: "top" | "bottom" | "imports"` inserts there whatever the op says (except delete).
+            if let Some(at) = parse_edge(start) {
+                if text.is_empty() || op == "delete" {
+                    hunks.push(invalid(format!("edits[{n}]: `{start}` inserts lines; pass new_text (delete needs anchors)")));
+                    continue;
+                }
+                hunks.push(Hunk::Edge {
+                    at,
+                    new: to_lines(text),
+                    header: format!("@@ {}", start.trim()),
+                });
+                continue;
+            }
+
             let (a, b) = split_range(start, get(&["end"]));
             let range = match &b {
                 Some(b) => format!("{a}..{b}"),
                 None => a.clone(),
             };
-            // `start: "top" | "bottom" | "imports"` inserts there whatever the op says (except delete).
-            if super::patch_parse::parse_edge(start).is_some() {
-                if text.is_empty() || op == "delete" {
-                    return Err(format!("edits[{n}]: `{start}` inserts lines; pass new_text (delete needs anchors)"));
-                }
-                patch.push_str(&format!("@@ {}\n", start.trim()));
-                body(&mut patch);
-                continue;
-            }
-            match op {
+            let kind = match op {
                 "replace" => {
                     if text.is_empty() {
-                        return Err(format!("edits[{n}]: new_text is empty (use op `delete` to remove lines)"));
+                        hunks.push(invalid(format!("edits[{n}]: new_text is empty (use op `delete` to remove lines)")));
+                        continue;
                     }
-                    patch.push_str(&format!("@@ {range}\n"));
-                    body(&mut patch);
+                    AnchorKind::Replace
                 }
-                "delete" => patch.push_str(&format!("@@ delete {range}\n")),
+                "delete" => AnchorKind::Delete,
                 "insert_after" | "insert_before" if text.is_empty() => {
-                    return Err(format!("edits[{n}]: new_text is empty"));
+                    hunks.push(invalid(format!("edits[{n}]: new_text is empty")));
+                    continue;
                 }
-                "insert_after" => {
-                    patch.push_str(&format!("@@ after {}\n", b.as_deref().unwrap_or(&a)));
-                    body(&mut patch);
+                "insert_after" => AnchorKind::After,
+                "insert_before" => AnchorKind::Before,
+                other => {
+                    hunks.push(invalid(format!(
+                        "edits[{n}]: unknown op `{other}` (replace, insert_after, insert_before, delete)"
+                    )));
+                    continue;
                 }
-                "insert_before" => {
-                    patch.push_str(&format!("@@ before {a}\n"));
-                    body(&mut patch);
+            };
+            let (s_str, e_str, header) = match kind {
+                AnchorKind::After => {
+                    let target = b.as_deref().unwrap_or(&a);
+                    (target, target, format!("@@ after {target}"))
                 }
-                other => return Err(format!("edits[{n}]: unknown op `{other}` (replace, insert_after, insert_before, delete)")),
+                AnchorKind::Before => (a.as_str(), a.as_str(), format!("@@ before {a}")),
+                AnchorKind::Delete => (a.as_str(), b.as_deref().unwrap_or(&a), format!("@@ delete {range}")),
+                AnchorKind::Replace => (a.as_str(), b.as_deref().unwrap_or(&a), format!("@@ {range}")),
+            };
+            match (super::doc::parse_anchor_rev(s_str), super::doc::parse_anchor_rev(e_str)) {
+                (Ok(s_anc), Ok(e_anc)) => {
+                    hunks.push(Hunk::Anchored {
+                        kind,
+                        start: s_anc,
+                        end: e_anc,
+                        new: if kind == AnchorKind::Delete { Vec::new() } else { to_lines(text) },
+                        header,
+                    });
+                }
+                _ => {
+                    hunks.push(Hunk::BadAnchor { raw: range, header });
+                }
             }
         }
+        ops.push(FileOp::Update { path: file.clone(), move_to: None, hunks });
     }
-    patch.push_str("*** End Patch\n");
+
     let single = files.len() == 1;
-    apply_patch(ws, &patch, cwd, false).map_err(|e| {
+    apply_ops(ws, ops, cwd, false, partial).map_err(|e| {
         let e = if single { name_overlapping_edits(&e, &files[0].1) } else { e };
         format!("{e}\n(no edits were applied)")
     })

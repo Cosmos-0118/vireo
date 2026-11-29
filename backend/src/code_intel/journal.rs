@@ -18,11 +18,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use xxhash_rust::xxh32::xxh32;
 
-use super::doc::{line_hash, locate, Doc};
+use super::doc::{fill_plain, line_hash, line_hash_u8, locate, Doc};
+use super::util::{invalidate_entries_cache, rel_of, resolve_existing};
 
 /// `(start row, rows removed, rows added)` in the coordinates of the text before the write.
 pub(crate) type Splice = (usize, usize, usize);
@@ -33,6 +35,11 @@ const MAX_FILES: usize = 256;
 const MAX_ROWS: usize = 200_000;
 /// How far apart (in rows) the two texts may drift before a diff gives up re-syncing.
 const RESYNC_WINDOW: usize = 300;
+
+/// Whether implicit journal tracking is active (disabled only when `VX_NO_JOURNAL=1`).
+pub(crate) fn enabled() -> bool {
+    std::env::var_os("VX_NO_JOURNAL").is_none_or(|v| v == "0")
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Journal {
@@ -45,6 +52,13 @@ struct Journal {
     last: Vec<u32>,
     /// Anchor hash per row of the last known text (for noting what was displayed).
     anchor_hashes: Vec<u8>,
+    /// Revision number of version index 0 (increments when oldest steps rotate out).
+    #[serde(default)]
+    base_rev: usize,
+    /// Per-version 1-byte line hashes (`version_hashes[v][row]` for version `v`), enabling
+    /// zero-token implicit hashline verification on plain `N` and `N@rV` anchors.
+    #[serde(default)]
+    version_hashes: Vec<Vec<u8>>,
     /// One entry per write, oldest first; entry `i` maps version `i` rows to version `i + 1`.
     steps: Vec<Vec<Splice>>,
     /// `shown[v]`: rows (version `v` coordinates) printed to the caller while the file was at
@@ -84,9 +98,31 @@ impl Journal {
             meta: None,
             last: Vec::new(),
             anchor_hashes: Vec::new(),
+            base_rev: 0,
+            version_hashes: vec![Vec::new()],
             steps: Vec::new(),
             shown: vec![HashSet::new()],
             seen_from_start: false,
+        }
+    }
+
+    fn current_rev(&self) -> usize {
+        self.base_rev + self.steps.len()
+    }
+
+    fn ensure_version_hashes(&mut self) {
+        let want = self.steps.len() + 1;
+        while self.version_hashes.len() < want {
+            self.version_hashes.insert(0, Vec::new());
+        }
+        if self.version_hashes.len() > want {
+            let excess = self.version_hashes.len() - want;
+            self.version_hashes.drain(0..excess);
+        }
+        if let Some(last) = self.version_hashes.last_mut() {
+            if last.is_empty() && !self.anchor_hashes.is_empty() {
+                *last = self.anchor_hashes.clone();
+            }
         }
     }
 
@@ -94,17 +130,25 @@ impl Journal {
         if sp.is_empty() {
             return;
         }
+        self.ensure_version_hashes();
         self.steps.push(sp);
         self.shown.push(HashSet::new());
+        self.version_hashes.push(Vec::new());
         if self.steps.len() > MAX_STEPS {
             self.steps.remove(0);
             self.shown.remove(0);
+            self.version_hashes.remove(0);
+            self.base_rev += 1;
         }
     }
 
     fn snapshot(&mut self, lines: &[String], fp: u64) {
         self.last = row_hashes(lines);
-        self.anchor_hashes = lines.iter().map(|l| u8::from_str_radix(&line_hash(l), 16).unwrap_or(0)).collect();
+        self.anchor_hashes = lines.iter().map(|l| line_hash_u8(l)).collect();
+        self.ensure_version_hashes();
+        if let Some(last) = self.version_hashes.last_mut() {
+            *last = self.anchor_hashes.clone();
+        }
         self.fp = fp;
         self.meta = file_meta(&self.path);
     }
@@ -121,6 +165,7 @@ impl Journal {
         if lines.len() > MAX_ROWS {
             self.steps.clear();
             self.shown = vec![HashSet::new()];
+            self.version_hashes = vec![Vec::new()];
         } else {
             let sp = diff_splices(&self.last, &row_hashes(&lines));
             self.push_step(sp);
@@ -263,11 +308,13 @@ struct Persisted {
     version: u32,
     /// key -> (unix seconds when last saved, journal)
     entries: HashMap<String, (u64, Journal)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    undo: Vec<UndoTx>,
 }
 
 /// Per journal file: digest of each entry as loaded, to tell which ones this process changed.
-fn baselines() -> &'static Mutex<HashMap<PathBuf, HashMap<String, u64>>> {
-    static B: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, u64>>>> = OnceLock::new();
+fn baselines() -> &'static Mutex<HashMap<PathBuf, (HashMap<String, u64>, usize)>> {
+    static B: OnceLock<Mutex<HashMap<PathBuf, (HashMap<String, u64>, usize)>>> = OnceLock::new();
     B.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -318,20 +365,32 @@ pub(crate) fn load_persisted(file: &Path) {
     let p = read_persisted(file);
     let mut base = HashMap::new();
     if let Ok(mut t) = table().lock() {
-        for (k, (_, j)) in p.entries {
+        for (k, (_, mut j)) in p.entries {
+            j.ensure_version_hashes();
             base.insert(k.clone(), digest(&j));
             t.entry(k).or_insert(j);
         }
     }
+    let undo_count = p.undo.len();
+    if !p.undo.is_empty() {
+        if let Ok(mut u) = undo_table().lock() {
+            for tx in p.undo {
+                let list = u.entry(tx.ws_key.clone()).or_default();
+                if !list.iter().any(|e| e.id == tx.id && e.label == tx.label) {
+                    list.push(tx);
+                }
+            }
+        }
+    }
     if let Ok(mut b) = baselines().lock() {
-        b.insert(file.to_path_buf(), base);
+        b.insert(file.to_path_buf(), (base, undo_count));
     }
 }
 
 /// Merges what this process changed since [`load_persisted`] into `file` (re-read first, so
 /// other processes' entries survive) and writes it atomically. Best effort: errors are ignored.
 pub(crate) fn save_persisted(file: &Path) {
-    let Some(base) = baselines().lock().ok().and_then(|mut b| b.remove(file)) else { return };
+    let Some((base, _)) = baselines().lock().ok().and_then(|mut b| b.remove(file)) else { return };
     let mut disk = read_persisted(file);
     let now = now_secs();
     {
@@ -353,6 +412,22 @@ pub(crate) fn save_persisted(file: &Path) {
                 disk.entries.remove(k);
             }
         }
+    }
+    if let Ok(u) = undo_table().lock() {
+        // Persist up to 2 MB of undo transactions for CLI `vx undo`.
+        let mut kept: Vec<UndoTx> = Vec::new();
+        let mut bytes_used = 0usize;
+        for list in u.values() {
+            for tx in list.iter().rev() {
+                let sz = tx.byte_size();
+                if bytes_used + sz <= 2 * 1024 * 1024 {
+                    bytes_used += sz;
+                    kept.push(tx.clone());
+                }
+            }
+        }
+        kept.reverse();
+        disk.undo = kept;
     }
     if disk.entries.len() > MAX_FILES {
         let mut by_age: Vec<(u64, String)> = disk.entries.iter().map(|(k, (at, _))| (*at, k.clone())).collect();
@@ -450,6 +525,409 @@ pub(crate) fn note_display(ws: &Path, args: &serde_json::Value, output: &str) {
             }
         }
     }
+}
+
+/// Record that `rows0` (0-based) of `full` were just displayed to the caller, syncing any foreign
+/// writes and returning the file's current revision `@rN` (or `None` when journaling is off or the
+/// file exceeds `MAX_ROWS`).
+pub(crate) fn note_shown(full: &Path, doc: &Doc, rows0: &[usize]) -> Option<usize> {
+    if !enabled() || doc.lines.len() > MAX_ROWS {
+        return None;
+    }
+    let text = doc.to_text();
+    let fp = fingerprint(&text);
+    let k = key(full);
+    let Ok(mut t) = table().lock() else { return None };
+    if t.len() >= MAX_FILES && !t.contains_key(&k) {
+        t.clear();
+    }
+    let j = t.entry(k).or_insert_with(|| {
+        let mut j = Journal::new(full);
+        j.snapshot(&doc.lines, fp);
+        j.seen_from_start = true;
+        j
+    });
+    if j.fp != fp {
+        j.sync(&text);
+    }
+    if let Some(s) = j.shown.last_mut() {
+        for &r in rows0 {
+            if r < doc.lines.len() {
+                s.insert(r);
+            }
+        }
+    }
+    Some(j.current_rev())
+}
+
+/// Workspace-relative paths of files edited during the current journal session.
+pub(crate) fn touched_files(ws: &Path) -> HashSet<String> {
+    let Ok(t) = table().lock() else { return HashSet::new() };
+    t.values()
+        .filter(|j| !j.steps.is_empty())
+        .map(|j| rel_of(ws, &j.path))
+        .collect()
+}
+
+/// Relocate a plain line range (`12..15`) or revision-pinned range (`12@r2..15@r2`) through the
+/// file's edit journal, verifying each mapped line against the 1-byte hash recorded at the version
+/// it was displayed.
+pub(crate) fn locate_plain_at(
+    full: &Path,
+    doc: &Doc,
+    rel: &str,
+    s_line: usize,
+    s_rev: Option<usize>,
+    e_line: usize,
+    e_rev: Option<usize>,
+) -> Result<(usize, usize), String> {
+    if s_line == 0 || e_line < s_line {
+        return Err(format!("invalid line range {s_line}..{e_line} in {rel}"));
+    }
+    let n = doc.lines.len();
+    let (sr, er) = (s_line - 1, e_line - 1);
+    if let (Some(a), Some(b)) = (s_rev, e_rev) {
+        if a != b {
+            return Err(format!("start revision @r{a} and end revision @r{b} differ in {rel}"));
+        }
+    }
+    let explicit_rev = s_rev.or(e_rev);
+    let check_bounds = || {
+        if e_line > n {
+            Err(format!("line {e_line} is past the end of {rel} ({n} lines)"))
+        } else {
+            Ok((sr, er))
+        }
+    };
+    let Ok(mut t) = table().lock() else { return check_bounds() };
+    let Some(j) = t.get_mut(&key(full)) else {
+        if let Some(rev) = explicit_rev {
+            if rev == 0 {
+                return check_bounds();
+            }
+            return Err(format!(
+                "revision @r{rev} is unknown for {rel} (no edit history recorded). Current lines near {s_line}:\n{}",
+                doc.snippet_near(s_line, 2)
+            ));
+        }
+        return check_bounds();
+    };
+    j.sync(&doc.to_text());
+    j.ensure_version_hashes();
+    let cur_v = j.steps.len();
+
+    // Helper: map (sr, er) from version index `v` to current doc, verifying recorded hashes.
+    let map_from = |j: &Journal, v: usize| -> Result<(usize, usize), String> {
+        let rev = j.base_rev + v;
+        let fwd = |row: usize| j.steps[v..].iter().try_fold(row, |p, st| map_step(st, p));
+        let (Some(a), Some(b)) = (fwd(sr), fwd(er)) else {
+            return Err(format!(
+                "line {} (from @r{rev}) was already modified or deleted by an earlier edit in {rel}. Current lines near {}:\n{}",
+                if s_line == e_line { s_line.to_string() } else { format!("{s_line}..{e_line}") },
+                s_line.min(n.max(1)),
+                doc.snippet_near(s_line, 2)
+            ));
+        };
+        if a > b || b >= n {
+            return Err(format!(
+                "line {} (from @r{rev}) mapped past the end of {rel} ({n} lines). Current lines near {}:\n{}",
+                e_line,
+                s_line.min(n.max(1)),
+                doc.snippet_near(s_line, 2)
+            ));
+        }
+        if let Some(vh) = j.version_hashes.get(v).filter(|vh| !vh.is_empty()) {
+            let hs = vh.get(sr).copied();
+            let he = vh.get(er).copied();
+            if hs.is_some_and(|h| line_hash_u8(&doc.lines[a]) != h)
+                || he.is_some_and(|h| line_hash_u8(&doc.lines[b]) != h)
+            {
+                return Err(format!(
+                    "line {} (from @r{rev}) changed in {rel}. Current lines near {}:\n{}",
+                    if s_line == e_line { s_line.to_string() } else { format!("{s_line}..{e_line}") },
+                    a + 1,
+                    doc.snippet_near(a + 1, 2)
+                ));
+            }
+        }
+        Ok((a, b))
+    };
+
+    if let Some(rev) = explicit_rev {
+        if rev < j.base_rev || rev > j.current_rev() {
+            return Err(format!(
+                "revision @r{rev} is out of range for {rel} (current: @r{}). Current lines near {s_line}:\n{}",
+                j.current_rev(),
+                doc.snippet_near(s_line, 2)
+            ));
+        }
+        let v = rev - j.base_rev;
+        return map_from(j, v);
+    }
+
+    // Plain line number with no explicit `@rN`: if edits occurred since the lines were displayed,
+    // use the most recent version where both endpoints were shown to the caller.
+    if !j.steps.is_empty() {
+        for v in (0..=cur_v).rev() {
+            if j.shown[v].contains(&sr) && j.shown[v].contains(&er) {
+                if v == cur_v {
+                    return check_bounds();
+                }
+                return map_from(j, v);
+            }
+        }
+    }
+    check_bounds()
+}
+
+/// Unified anchor-pair resolver handling explicit hashes (`12#ab`), revision-pinned lines (`12@r2`),
+/// plain line numbers (`12`, auto-relocated via journal), and `12|snippet` anchors.
+pub(crate) fn locate_any(
+    full: &Path,
+    doc: &Doc,
+    rel: &str,
+    s: &(usize, String, Option<usize>, Option<String>),
+    e: &(usize, String, Option<usize>, Option<String>),
+) -> Result<(usize, usize), String> {
+    let s_plain = s.1.is_empty();
+    let e_plain = e.1.is_empty();
+    // Both plain (or @rN) with no `|snippet`: relocate directly through the journal!
+    if s_plain && e_plain && s.3.is_none() && e.3.is_none() {
+        return locate_plain_at(full, doc, rel, s.0, s.2, e.0, e.2);
+    }
+    // At least one side has an explicit hash or `|snippet`: fill any plain side via snippet/journal.
+    let s_filled = if s_plain {
+        if s.3.is_some() {
+            fill_plain(doc, rel, &(s.0, String::new()), s.3.as_deref())?
+        } else {
+            let (r, _) = locate_plain_at(full, doc, rel, s.0, s.2, s.0, s.2)?;
+            (r + 1, line_hash(&doc.lines[r]))
+        }
+    } else {
+        (s.0, s.1.clone())
+    };
+    let e_filled = if e_plain {
+        if e.3.is_some() {
+            fill_plain(doc, rel, &(e.0, String::new()), e.3.as_deref())?
+        } else {
+            let (r, _) = locate_plain_at(full, doc, rel, e.0, e.2, e.0, e.2)?;
+            (r + 1, line_hash(&doc.lines[r]))
+        }
+    } else {
+        (e.0, e.1.clone())
+    };
+    locate_at(full, doc, rel, &s_filled, &e_filled, s.3.as_deref())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transactional multi-file undo (bounded ring buffer)
+// ---------------------------------------------------------------------------------------------
+
+const MAX_UNDO_TXS: usize = 16;
+const MAX_UNDO_BYTES: usize = 8 * 1024 * 1024;
+static NEXT_UNDO_ID: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct UndoEntry {
+    pub full: PathBuf,
+    pub rel: String,
+    /// `Some(bytes)` = file existed before the op; `None` = file was created by the op.
+    pub before: Option<Vec<u8>>,
+    /// `Some(bytes)` = file content after the op; `None` = file was deleted by the op.
+    pub after: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct UndoTx {
+    id: usize,
+    ws_key: String,
+    label: String,
+    files: Vec<UndoEntry>,
+}
+
+impl UndoTx {
+    fn byte_size(&self) -> usize {
+        self.files
+            .iter()
+            .map(|f| f.before.as_ref().map_or(0, Vec::len) + f.after.as_ref().map_or(0, Vec::len))
+            .sum()
+    }
+}
+
+fn undo_table() -> &'static Mutex<HashMap<String, Vec<UndoTx>>> {
+    static U: OnceLock<Mutex<HashMap<String, Vec<UndoTx>>>> = OnceLock::new();
+    U.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record a completed mutating operation so `undo` can roll it back atomically.
+pub(crate) fn record_undo(ws: &Path, label: String, files: Vec<UndoEntry>) {
+    if files.is_empty() {
+        return;
+    }
+    let ws_key = key(ws);
+    let tx = UndoTx {
+        id: NEXT_UNDO_ID.fetch_add(1, Ordering::Relaxed),
+        ws_key: ws_key.clone(),
+        label,
+        files,
+    };
+    if tx.byte_size() > MAX_UNDO_BYTES {
+        return;
+    }
+    let Ok(mut map) = undo_table().lock() else { return };
+    let stack = map.entry(ws_key).or_default();
+    stack.push(tx);
+    while stack.len() > MAX_UNDO_TXS {
+        stack.remove(0);
+    }
+    let mut total: usize = stack.iter().map(UndoTx::byte_size).sum();
+    while total > MAX_UNDO_BYTES && stack.len() > 1 {
+        total -= stack.remove(0).byte_size();
+    }
+}
+
+/// Roll back the last `steps` mutating operations (or the latest operation touching `path`).
+pub(crate) fn undo(
+    ws: &Path,
+    steps: usize,
+    path: Option<&str>,
+    cwd: Option<&Path>,
+    list: bool,
+    dry_run: bool,
+    force: bool,
+) -> Result<String, String> {
+    let ws_key = key(ws);
+    let target_full = match path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => Some(resolve_existing(ws, cwd, p, true, false).map(|(f, _)| f).or_else(|_| super::util::resolve(ws, p))?),
+        None => None,
+    };
+
+    let mut map = undo_table().lock().map_err(|_| "undo lock poisoned".to_string())?;
+    let stack = map.entry(ws_key).or_default();
+    if list {
+        if stack.is_empty() {
+            return Ok("No undo history recorded in this workspace.".into());
+        }
+        let mut out = format!("Undo history ({} operation(s), newest first):\n", stack.len());
+        for (i, tx) in stack.iter().rev().enumerate() {
+            let names: Vec<&str> = tx.files.iter().map(|f| f.rel.as_str()).take(5).collect();
+            let more = if tx.files.len() > 5 { format!(" +{}", tx.files.len() - 5) } else { String::new() };
+            out.push_str(&format!("  {}. [op #{}] {} ({}{more})\n", i + 1, tx.id, tx.label, names.join(", ")));
+        }
+        return Ok(out);
+    }
+
+    if stack.is_empty() {
+        return Err("nothing to undo (no recorded operations in this workspace)".into());
+    }
+    let steps = steps.max(1);
+
+    // Path-scoped undo: undo only `target_full` from the most recent transaction touching it.
+    if let Some(ref tf) = target_full {
+        let tf_key = key(tf);
+        let Some(pos) = stack.iter().rposition(|tx| tx.files.iter().any(|f| key(&f.full) == tf_key)) else {
+            return Err(format!("no undo entry found for {}", rel_of(ws, tf)));
+        };
+        let entry = stack[pos].files.iter().find(|f| key(&f.full) == tf_key).unwrap().clone();
+        let label = stack[pos].label.clone();
+        if !force {
+            let cur = std::fs::read(&entry.full).ok();
+            if cur != entry.after {
+                return Err(format!(
+                    "{} was modified outside vx since `{label}`; pass force=true to overwrite anyway",
+                    entry.rel
+                ));
+            }
+        }
+        if dry_run {
+            let action = if entry.before.is_some() { "restore" } else { "remove created" };
+            return Ok(format!("Dry run: would {action} {} (from `{label}`).", entry.rel));
+        }
+        apply_undo_entry(&entry)?;
+        stack[pos].files.retain(|f| key(&f.full) != tf_key);
+        if stack[pos].files.is_empty() {
+            stack.remove(pos);
+        }
+        invalidate_entries_cache();
+        return Ok(format!("Undid {} (from `{label}`).", entry.rel));
+    }
+
+    let count = steps.min(stack.len());
+    let to_undo: Vec<UndoTx> = stack[stack.len() - count..].iter().rev().cloned().collect();
+
+    // Check for external modifications on the latest state of each touched file.
+    if !force {
+        let mut checked: HashSet<String> = HashSet::new();
+        for tx in &to_undo {
+            for f in &tx.files {
+                let fk = key(&f.full);
+                if !checked.insert(fk) {
+                    continue;
+                }
+                let cur = std::fs::read(&f.full).ok();
+                if cur != f.after {
+                    return Err(format!(
+                        "{} was modified externally since `{}`; pass force=true to undo anyway (nothing was changed)",
+                        f.rel, tx.label
+                    ));
+                }
+            }
+        }
+    }
+
+    if dry_run {
+        let mut out = format!("Dry run: would undo {} operation(s):\n", to_undo.len());
+        for tx in &to_undo {
+            let names: Vec<&str> = tx.files.iter().map(|f| f.rel.as_str()).collect();
+            out.push_str(&format!("  - {} ({})\n", tx.label, names.join(", ")));
+        }
+        return Ok(out);
+    }
+
+    let mut restored_files: Vec<String> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    for tx in &to_undo {
+        labels.push(tx.label.clone());
+        for f in tx.files.iter().rev() {
+            apply_undo_entry(f)?;
+            if !restored_files.contains(&f.rel) {
+                restored_files.push(f.rel.clone());
+            }
+        }
+    }
+    stack.truncate(stack.len() - count);
+    invalidate_entries_cache();
+    Ok(format!(
+        "Undid {} operation(s) ({}): restored {} file(s): {}",
+        to_undo.len(),
+        labels.join("; "),
+        restored_files.len(),
+        restored_files.join(", ")
+    ))
+}
+
+fn apply_undo_entry(f: &UndoEntry) -> Result<(), String> {
+    let cur = std::fs::read_to_string(&f.full).ok();
+    match &f.before {
+        Some(bytes) => {
+            if let Some(parent) = f.full.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&f.full, bytes).map_err(|e| format!("cannot restore {}: {e}", f.rel))?;
+            if let (Some(old_s), Ok(new_s)) = (cur, String::from_utf8(bytes.clone())) {
+                record(&f.full, &old_s, &new_s, None);
+            } else {
+                forget(&f.full);
+            }
+        }
+        None => {
+            if f.full.exists() {
+                std::fs::remove_file(&f.full).map_err(|e| format!("cannot remove {}: {e}", f.rel))?;
+            }
+            forget(&f.full);
+        }
+    }
+    Ok(())
 }
 
 /// Like `locate`, but first maps the anchors forward through the writes seen on the file. A unique

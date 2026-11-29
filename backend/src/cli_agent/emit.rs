@@ -29,6 +29,7 @@ pub(crate) async fn emit(state: &AppState, tx: &mpsc::Sender<Result<Event, Infal
                     | "ast_rewrite"
                     | "mcp__vx__release"
                     | "mcp__vx__create"
+                    | "mcp__vx__undo"
             ) {
                 state.notify_fs_changed(vec!["cli".to_string()]);
             }

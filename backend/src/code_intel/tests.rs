@@ -180,17 +180,17 @@ fn search_recovers_monorepo_globs_paths_context_literal_and_files() {
         &SearchOpts { literal: true, path: Some("frontend".into()), ..Default::default() },
     )
     .unwrap();
-    // Narrow searches include anchored context, grouped under a `# file` header.
-    assert!(lit.contains("BranchBar.tsx") && lit.contains("2#") && lit.contains("|const badge"), "{lit}");
+    // Narrow searches include anchored context, grouped under a `# file @rN` header.
+    assert!(lit.contains("BranchBar.tsx") && lit.contains("@r0") && lit.contains("2|const badge"), "{lit}");
 
-    // Context (`-C 1`) returns anchored surrounding lines.
+    // Context (`-C 1`) returns surrounding lines (`N-` context, `N|` hit).
     let ctx = search(
         &ws,
         "badge",
         &SearchOpts { context: 1, path: Some("frontend".into()), ..Default::default() },
     )
     .unwrap();
-    assert!(ctx.contains("1#") && ctx.contains("2#") && ctx.contains("3#"), "{ctx}");
+    assert!(ctx.contains("1-") && ctx.contains("2|") && ctx.contains("3-"), "{ctx}");
 
     // Files-only (`-l`) returns file hit counts.
     let fl = search(&ws, "badge", &SearchOpts { files_only: true, ..Default::default() }).unwrap();
@@ -533,7 +533,7 @@ fn familiar_parameter_names_and_range_strings_work_first_try() {
     assert!(r.contains("Replaced 1"), "{r}");
     // search with `pattern`, edit with `new_string`.
     let s = run_op(&ws, "search", &json!({"pattern": "three"})).unwrap();
-    assert!(s.contains("# a.txt") && s.contains("|three") && s.contains("4#"), "{s}");
+    assert!(s.contains("# a.txt") && s.contains("3|three") && s.contains("4-four"), "{s}");
     // `path:symbol-or-range` and Read-style offset/limit both work over the MCP-style `view`.
     let v = run_op(&ws, "view", &json!({"path": "a.txt:3..4"})).unwrap();
     assert!(v.contains("|three") && v.contains("|four") && !v.contains("|one"), "{v}");
@@ -561,7 +561,7 @@ fn view_never_returns_zero_lines_for_a_huge_line() {
     let huge = "x".repeat(60_000);
     std::fs::write(ws.join("min.js"), format!("{huge}\nsecond\n")).unwrap();
     let v = view(&ws, "min.js", None, None).unwrap();
-    assert!(v.contains("1#") && v.contains("chars on this line]"), "first line shown, clipped");
+    assert!(v.contains("1|") && v.contains("chars on this line]"), "first line shown, clipped");
     assert!(v.contains("second"), "{}", &v[v.len().saturating_sub(200)..]);
     assert!(v.len() < 8_000, "{}", v.len());
 }
@@ -960,7 +960,7 @@ fn view_continuation_hint_is_a_copyable_spec() {
     assert!(!v.contains("vx view"), "hint must work for both CLI and MCP callers: {v}");
     // The hinted spec round-trips through the same entry point.
     let next = view(&ws, "big.txt:501..800", None, None).unwrap();
-    assert!(next.contains("501#") && next.contains("800#"), "{next}");
+    assert!(next.contains("501|") && next.contains("800|"), "{next}");
 }
 
 #[test]
@@ -1560,7 +1560,7 @@ fn stale_anchors_follow_earlier_edits_exactly() {
     }
     std::fs::write(ws.join("a.rs"), &src).unwrap();
     // Anchors printed before any edit: the `}` closing f7's `if`, and f9's call line.
-    let v0 = view(&ws, "a.rs", None, None).unwrap();
+    let v0 = view_with_opts(&ws, "a.rs", None, None, ViewOpts { hashes: true, ..Default::default() }).unwrap();
     let anchor = |needle_row: usize| {
         let l = v0.lines().find(|l| l.starts_with(&format!("{needle_row}#"))).unwrap();
         l.split('|').next().unwrap().to_string()
@@ -1583,7 +1583,7 @@ fn stale_anchors_follow_earlier_edits_exactly() {
 fn journal_is_dropped_when_the_file_changes_behind_its_back() {
     let ws = tmp("journal-ext");
     std::fs::write(ws.join("a.txt"), "a\nb\nc\nd\ne\nf\n").unwrap();
-    let v0 = view(&ws, "a.txt", None, None).unwrap();
+    let v0 = view_with_opts(&ws, "a.txt", None, None, ViewOpts { hashes: true, ..Default::default() }).unwrap();
     let e5 = v0.lines().nth(5).unwrap().split('|').next().unwrap().to_string(); // header + a b c d e
     run_op(&ws, "edit", &json!({"path": "a.txt", "old_text": "a\n", "new_text": "a\nA\n"})).unwrap();
     // Someone else rewrites the file: the recorded shifts no longer describe it.
@@ -1618,7 +1618,7 @@ fn display_history_picks_between_versions_and_never_guesses() {
         out.lines().find(|l| l.starts_with(&format!("{row}#"))).unwrap().split('|').next().unwrap().to_string()
     };
     // f4's closing brace is row 15. Read the file, then add two lines at the top.
-    let v0 = run_op(&ws, "view", &json!({"path": "a.rs"})).unwrap();
+    let v0 = run_op(&ws, "view", &json!({"path": "a.rs", "hashes": true})).unwrap();
     let close_f4 = anchor_of(&v0, 15);
     run_op(&ws, "edit", &json!({"path": "a.rs", "at": "top", "new_text": "// one\n// two"})).unwrap();
     // The edit printed only rows near the top, so row 15 was shown at version 0 alone: unambiguous
@@ -1628,10 +1628,10 @@ fn display_history_picks_between_versions_and_never_guesses() {
     assert_eq!(row_of(&t, "} // f4"), row_of(&t, "g(4);") + 1, "{t}");
 
     // Show the whole file again after another shift: the same token now has two displayed meanings.
-    let v1 = run_op(&ws, "view", &json!({"path": "a.rs"})).unwrap();
+    let v1 = run_op(&ws, "view", &json!({"path": "a.rs", "hashes": true})).unwrap();
     let stale = anchor_of(&v1, 12);
     run_op(&ws, "edit", &json!({"path": "a.rs", "at": "top", "new_text": "// three"})).unwrap();
-    run_op(&ws, "view", &json!({"path": "a.rs"})).unwrap();
+    run_op(&ws, "view", &json!({"path": "a.rs", "hashes": true})).unwrap();
     let before = read(&ws, "a.rs");
     match run_op(&ws, "edit", &json!({"path": "a.rs", "at": stale, "new_text": "}"})) {
         // Either the one displayed meaning won, or it refused and listed the candidates: never a silent guess.
@@ -1651,7 +1651,7 @@ fn foreign_writes_are_diffed_into_the_journal() {
         src.push_str(&format!("let v{i} = 1;\n}}\n"));
     }
     std::fs::write(ws.join("a.rs"), &src).unwrap();
-    let v0 = run_op(&ws, "view", &json!({"path": "a.rs"})).unwrap();
+    let v0 = run_op(&ws, "view", &json!({"path": "a.rs", "hashes": true})).unwrap();
     let a = |row: usize| v0.lines().find(|l| l.starts_with(&format!("{row}#"))).unwrap().split('|').next().unwrap().to_string();
     let target = a(42); // the `}` after `let v20`
     // An editor prepends 3 lines and the journal never sees it.
@@ -1694,7 +1694,7 @@ fn stale_anchor_maps_through_edits_made_by_earlier_cli_runs() {
         .unwrap();
     std::fs::write(&full, format!("fn a() {{\n}}\nfn b() {{\n{decoy}\n}}\n{target}\n")).unwrap();
     // Run 1 prints `6#hh|    c_body();`.
-    let v = cli_run(&ws, &jf, &full, "view", json!({"path": "a.rs"})).unwrap();
+    let v = cli_run(&ws, &jf, &full, "view", json!({"path": "a.rs", "hashes": true})).unwrap();
     let anchor = v.lines().find(|l| l.starts_with("6#")).unwrap().to_string();
     assert!(anchor.ends_with(target), "{anchor}");
     // Run 2 adds two lines above it: row 6 now holds the decoy.
@@ -1743,4 +1743,261 @@ fn corrupt_or_foreign_journal_file_is_ignored() {
     // The broken file was replaced by a valid one.
     let saved: Value = serde_json::from_slice(&std::fs::read(&jf).unwrap()).unwrap();
     assert_eq!(saved["version"], 1);
+}
+
+#[test]
+fn implicit_hashlines_and_plain_line_relocation_work_without_hashes() {
+    let ws = tmp("implicit-hl");
+    let mut src = String::new();
+    for i in 0..8 {
+        src.push_str(&format!("fn f{i}() {{\n    work({i});\n}}\n"));
+    }
+    std::fs::write(ws.join("a.rs"), &src).unwrap();
+    // Default view prints `@r0` header and `N|code` (no `#hh` token tax).
+    let v0 = run_op(&ws, "view", &json!({"path": "a.rs"})).unwrap();
+    assert!(v0.starts_with("# a.rs @r0 "), "{v0}");
+    assert!(v0.contains("17|    work(5);") && !v0.contains("17#"), "{v0}");
+
+    // Add 3 lines at the top -> shifts everything below by +3.
+    run_op(&ws, "edit", &json!({"path": "a.rs", "at": "top", "new_text": "// 1\n// 2\n// 3"})).unwrap();
+
+    // Plain line number `17` from @r0 auto-relocates to line 20 (`work(5)`), verifying hash!
+    run_op(&ws, "edit", &json!({"path": "a.rs", "at": "17", "new_text": "    work(55);"})).unwrap();
+    let after = read(&ws, "a.rs");
+    assert!(after.contains("fn f5() {\n    work(55);\n}"), "{after}");
+
+    // Explicit revision pin `20@r0` (was `work(6)` at line 20 in @r0) relocates to line 23!
+    run_op(&ws, "edit", &json!({"path": "a.rs", "at": "20@r0", "new_text": "    work(66);"})).unwrap();
+    let after2 = read(&ws, "a.rs");
+    assert!(after2.contains("fn f6() {\n    work(66);\n}"), "{after2}");
+
+    // Editing a line already deleted since @r0 is rejected cleanly instead of editing the wrong line.
+    run_op(&ws, "edit", &json!({"path": "a.rs", "at": "delete 14@r0"})).unwrap();
+    let err = run_op(&ws, "edit", &json!({"path": "a.rs", "at": "14@r0", "new_text": "oops"})).unwrap_err();
+    assert!(err.contains("modified or deleted"), "{err}");
+}
+
+#[test]
+fn prefix_free_hunks_handle_plus_and_minus_operators() {
+    let ws = tmp("prefix-free-ops");
+    std::fs::write(ws.join("a.js"), "const s = \"a\";\nlet i = 0;\n").unwrap();
+    let patch = "*** Update File: a.js\n@@ 1..2\nconst s = \"hello\"\n+ \" world\";\n++i;\n";
+    apply_patch(&ws, patch, None, false).unwrap();
+    assert_eq!(read(&ws, "a.js"), "const s = \"hello\"\n+ \" world\";\n++i;\n");
+
+    std::fs::write(ws.join("notes.md"), "# Title\nold\n").unwrap();
+    let md_patch = "*** Update File: notes.md\n@@ 1..2\n# Title\n+ item a\n- item b\n";
+    apply_patch(&ws, md_patch, None, false).unwrap();
+    assert_eq!(read(&ws, "notes.md"), "# Title\n+ item a\n- item b\n");
+}
+
+#[test]
+fn patch_staging_fix_drop_and_partial_apply() {
+    let ws = tmp("patch-staging");
+    std::fs::write(ws.join("a.rs"), "let a = 1;\nlet b = 2;\n").unwrap();
+    std::fs::write(ws.join("b.rs"), "let x = 10;\nlet y = 20;\n").unwrap();
+    let bad = "*** Begin Patch\n*** Update File: a.rs\n@@ 1\n+let a = 100;\n*** Update File: b.rs\n@@ 2#ff\n+let y = 200;\n*** End Patch\n";
+    let err = run_op(&ws, "apply", &json!({"patch": bad})).unwrap_err();
+    assert!(err.contains("nothing was written") && err.contains("patch_id"), "{err}");
+    // Nothing written atomically.
+    assert_eq!(read(&ws, "a.rs"), "let a = 1;\nlet b = 2;\n");
+
+    // Extract staged patch_id and fix ONLY hunk #2!
+    let pid = err.split("patch_id \"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let ok = run_op(&ws, "apply", &json!({"patch_id": pid, "fix": {"2": "@@ 2\n+let y = 200;"}})).unwrap();
+    assert!(ok.contains("Applied patch: 2 file(s)"), "{ok}");
+    assert_eq!(read(&ws, "a.rs"), "let a = 100;\nlet b = 2;\n");
+    assert_eq!(read(&ws, "b.rs"), "let x = 10;\nlet y = 200;\n");
+
+    // Partial mode applies valid hunks immediately and stages the failed hunk.
+    let bad2 = "*** Begin Patch\n*** Update File: a.rs\n@@ 2\n+let b = 222;\n*** Update File: b.rs\n@@ 1#00\n+let x = 999;\n*** End Patch\n";
+    let part = run_op(&ws, "apply", &json!({"patch": bad2, "partial": true})).unwrap();
+    assert!(part.contains("Applied patch: 1 file(s)") && part.contains("staged as patch_id"), "{part}");
+    assert_eq!(read(&ws, "a.rs"), "let a = 100;\nlet b = 222;\n");
+    assert_eq!(read(&ws, "b.rs"), "let x = 10;\nlet y = 200;\n");
+
+    // edit_batch reports ALL failed entries in a single call (no fail-fast on edits[1]).
+    let batch_err = run_op(
+        &ws,
+        "edit",
+        &json!({"path": "a.rs", "edits": [
+            {"old_text": "nonexistent_one", "new_text": "x"},
+            {"old_text": "nonexistent_two", "new_text": "y"}
+        ]}),
+    )
+    .unwrap_err();
+    assert!(batch_err.contains("edits[1]") && batch_err.contains("edits[2]"), "{batch_err}");
+}
+
+#[test]
+fn view_fold_enclosing_line_and_batch_modifiers() {
+    let ws = tmp("view-fold");
+    let src = "use std::io;\n\nstruct Cfg {\n    port: u16,\n}\n\nfn long_fn(c: &Cfg) -> u16 {\n    let a = c.port;\n    let b = a + 1;\n    let d = b + 2;\n    let e = d + 3;\n    e\n}\n\nfn small() -> i32 { 1 }\n";
+    std::fs::write(ws.join("srv.rs"), src).unwrap();
+
+    // `fold: true` collapses multi-line function body while keeping struct & signature intact.
+    let folded = run_op(&ws, "view", &json!({"path": "srv.rs", "fold": true})).unwrap();
+    assert!(folded.contains("struct Cfg") && folded.contains("port: u16"), "{folded}");
+    assert!(folded.contains("fn long_fn") && folded.contains("… } // lines 7..13 (7 lines)"), "{folded}");
+    assert!(!folded.contains("let b = a + 1;"), "{folded}");
+
+    // `@10` expands to enclosing symbol `long_fn` (lines 7..13).
+    let enc = run_op(&ws, "view", &json!({"path": "srv.rs", "target": "@10"})).unwrap();
+    assert!(enc.contains("long_fn lines 7..13") && enc.contains("let d = b + 2;"), "{enc}");
+
+    // Batch `specs` supports `?outline` and `?fold`.
+    let batch = run_op(&ws, "view", &json!({"specs": ["srv.rs?outline", "srv.rs?fold"]})).unwrap();
+    assert!(batch.contains("struct Cfg") && batch.contains("lines 7..13 (7 lines)"), "{batch}");
+}
+
+#[test]
+fn search_multi_query_grouped_flat_and_gitignore() {
+    let ws = tmp("search-multi");
+    std::fs::write(ws.join(".gitignore"), "ignored_dir/\n").unwrap();
+    std::fs::create_dir_all(ws.join("ignored_dir")).unwrap();
+    std::fs::write(ws.join("ignored_dir/secret.rs"), "fn alpha_hit() {}\n").unwrap();
+    std::fs::write(ws.join("a.rs"), "fn alpha_hit() {}\nfn beta_hit() {}\n").unwrap();
+
+    // Built-in file collector respects `.gitignore`.
+    let (hits, _) = builtin_search(&ws, "alpha_hit", &[], &[], &SearchOpts::default()).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].0, "a.rs");
+
+    // Parallel multi-query search returns both sections in one call.
+    let multi = run_op(&ws, "search", &json!({"queries": ["alpha_hit", "beta_hit"]})).unwrap();
+    assert!(multi.contains("=== query: alpha_hit ===") && multi.contains("=== query: beta_hit ==="), "{multi}");
+    assert!(multi.contains("fn alpha_hit()") && multi.contains("fn beta_hit()"), "{multi}");
+}
+
+#[test]
+fn transactional_undo_rolls_back_multi_file_ops_and_guards_external_edits() {
+    let ws = tmp("undo-tx");
+    std::fs::write(ws.join("a.rs"), "let a = 1;\n").unwrap();
+    std::fs::write(ws.join("b.rs"), "let b = 2;\n").unwrap();
+
+    // Multi-file apply + create.
+    let patch = "*** Begin Patch\n*** Update File: a.rs\n@@ 1\n+let a = 10;\n*** Update File: b.rs\n@@ 1\n+let b = 20;\n*** Add File: c.rs\n+let c = 30;\n*** End Patch\n";
+    run_op(&ws, "apply", &json!({"patch": patch})).unwrap();
+    assert!(ws.join("c.rs").exists());
+
+    // List undo history.
+    let list = run_op(&ws, "undo", &json!({"list": true})).unwrap();
+    assert!(list.contains("apply (3 file(s))"), "{list}");
+
+    // External modification blocks undo unless `force: true`.
+    std::fs::write(ws.join("a.rs"), "let a = 999;\n").unwrap();
+    let blocked = run_op(&ws, "undo", &json!({})).unwrap_err();
+    assert!(blocked.contains("modified externally"), "{blocked}");
+
+    // With `force: true`, atomically restores a.rs, b.rs and removes created c.rs!
+    let undone = run_op(&ws, "undo", &json!({"force": true})).unwrap();
+    assert!(undone.contains("Undid 1 operation(s)"), "{undone}");
+    assert_eq!(read(&ws, "a.rs"), "let a = 1;\n");
+    assert_eq!(read(&ws, "b.rs"), "let b = 2;\n");
+    assert!(!ws.join("c.rs").exists());
+}
+
+#[test]
+fn ast_combinators_and_staged_dry_run_rewrites() {
+    let ws = tmp("ast-combo");
+    let src = "fn keep() {\n    foo(1);\n}\nfn target() {\n    foo(2);\n    foo(3);\n}\n";
+    std::fs::write(ws.join("a.rs"), src).unwrap();
+
+    // `inside` restricts matches to calls inside `fn target`.
+    let inside = run_op(&ws, "ast", &json!({"pattern": "foo($X)", "inside": "fn target() { $$$ }", "lang": "rust"})).unwrap();
+    assert!(inside.contains("2 match(es)") && inside.contains("foo(2)") && !inside.contains("foo(1)"), "{inside}");
+
+    // `not` excludes `foo(3)`.
+    let filtered = run_op(&ws, "ast", &json!({"pattern": "foo($X)", "inside": "fn target() { $$$ }", "not": "foo(3)", "lang": "rust"})).unwrap();
+    assert!(filtered.contains("1 match(es)") && filtered.contains("foo(2)") && !filtered.contains("foo(3)"), "{filtered}");
+
+    // `dry_run: true` with `rewrite` stages a `patch_id` and writes nothing; dropping match #1 commits only match #2!
+    let dry = run_op(&ws, "ast", &json!({"pattern": "foo($X)", "inside": "fn target() { $$$ }", "rewrite": "bar($X)", "lang": "rust", "dry_run": true})).unwrap();
+    assert!(dry.contains("Staged rewrite as patch_id"), "{dry}");
+    assert_eq!(read(&ws, "a.rs"), src);
+    let pid = dry.split("patch_id \"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    run_op(&ws, "apply", &json!({"patch_id": pid, "drop": [1]})).unwrap();
+    let after = read(&ws, "a.rs");
+    assert!(after.contains("foo(1)") && after.contains("foo(2)") && after.contains("bar(3)"), "{after}");
+}
+
+#[test]
+fn xref_def_refs_callers_callees_impact_and_explore() {
+    let ws = tmp("xref-test");
+    std::fs::write(
+        ws.join("lib.rs"),
+        "pub fn helper(x: i32) -> i32 {\n    x + 1\n}\n\npub fn caller(v: i32) -> i32 {\n    // comment mentioning helper\n    let s = \"helper\";\n    let _ = s;\n    helper(v)\n}\n\n#[test]\nfn test_caller() {\n    assert_eq!(caller(1), 2);\n}\n",
+    )
+    .unwrap();
+
+    let def = run_op(&ws, "xref", &json!({"symbol": "helper", "mode": "def"})).unwrap();
+    assert!(def.contains("lib.rs") && def.contains("pub fn helper"), "{def}");
+
+    // Comments and string literals are filtered out; only the real AST call remains.
+    let refs = run_op(&ws, "xref", &json!({"symbol": "helper", "mode": "refs"})).unwrap();
+    assert!(refs.contains("[CALL in fn caller") && !refs.contains("comment mentioning") && !refs.contains("\"helper\""), "{refs}");
+
+    let callees = run_op(&ws, "xref", &json!({"symbol": "caller", "mode": "callees"})).unwrap();
+    assert!(callees.contains("helper -> lib.rs:1..3"), "{callees}");
+
+    let impact = run_op(&ws, "xref", &json!({"symbol": "helper", "mode": "impact"})).unwrap();
+    assert!(impact.contains("Direct callers: 1 production") && impact.contains("test_caller"), "{impact}");
+
+    // Compound `explore` runs map + xref + view concurrently in 1 call.
+    let exp = run_op(
+        &ws,
+        "explore",
+        &json!({"steps": [
+            {"op": "map"},
+            {"op": "xref", "symbol": "helper", "mode": "callers"},
+            {"op": "view", "path": "lib.rs", "target": "helper"}
+        ]}),
+    )
+    .unwrap();
+    assert!(exp.contains("=== step 1 (map) ===") && exp.contains("=== step 2 (xref) ===") && exp.contains("=== step 3 (view) ==="), "{exp}");
+}
+
+#[test]
+fn git_status_anchored_diff_blame_and_log() {
+    let ws = tmp("git-intel");
+    let git = |args: &[&str]| {
+        let mut c = super::util::command("git");
+        c.current_dir(&ws).args(args);
+        let o = super::util::run_capture(c, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(o.code, 0, "git {:?} failed: {}", args, o.stderr);
+    };
+    git(&["init"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(ws.join("a.rs"), "fn alpha() -> i32 {\n    1\n}\n\nfn beta() -> i32 {\n    2\n}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+
+    // Modify a.rs -> anchored diff shows live line numbers & changed symbol, and allows immediate edit without view!
+    std::fs::write(ws.join("a.rs"), "fn alpha() -> i32 {\n    10\n}\n\nfn beta() -> i32 {\n    2\n}\n").unwrap();
+    let status = run_op(&ws, "git", &json!({"action": "status"})).unwrap();
+    assert!(status.contains("Modified") && status.contains("a.rs"), "{status}");
+
+    let diff = run_op(&ws, "git", &json!({"action": "diff"})).unwrap();
+    assert!(diff.contains("M a.rs @r0") && diff.contains("(in alpha)") && diff.contains("2|+    10"), "{diff}");
+
+    let blame = run_op(&ws, "git", &json!({"action": "blame", "path": "a.rs", "target": "beta"})).unwrap();
+    assert!(blame.contains("[5..7]") && blame.contains("init"), "{blame}");
+
+    let log = run_op(&ws, "git", &json!({"action": "log", "limit": 5})).unwrap();
+    assert!(log.contains("init"), "{log}");
+}
+
+#[test]
+fn check_enclosing_symbol_context_and_job_list_cancel() {
+    let ws = tmp("check-sym");
+    std::fs::write(ws.join("a.rs"), "fn broken() {\n    let x: i32 = \"bad\";\n}\n").unwrap();
+    let raw = "error[E0308]: mismatched types\n --> a.rs:2:18\n  |\n2 |     let x: i32 = \"bad\";\n  |                  ^^^^^ expected `i32`, found `&str`\n";
+    let diags = parse_diags(raw, "");
+    let rendered = render_diags(&ws, &diags, "cargo check", 0.5, false);
+    assert!(rendered.contains("(in broken lines 1..3)"), "{rendered}");
+
+    // Job list works when idle.
+    let list = run_op(&ws, "check", &json!({"action": "list"})).unwrap();
+    assert!(list.contains("No active background check jobs") || list.contains("Active background"), "{list}");
 }

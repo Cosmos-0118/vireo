@@ -1,17 +1,20 @@
 //! CLI help and usage text for `vx`.
 
-pub const USAGE: &str = "vx <map|outline|view|search|apply|replace|edit|symbol|create|ast|check|release|mcp> ...   (vx help for details)\n\
+pub const USAGE: &str = "vx <map|outline|view|search|xref|git|undo|apply|replace|edit|symbol|create|ast|check|release|mcp> ...   (vx help for details)\n\
   vx map [query] [--dir D]\n\
   vx outline <file>\n\
-  vx view <file> [symbol|A..B,C..D]  |  vx view <file:A..B> <file2:C..D> ...\n\
-  vx search <regex> [path] [-g G]... [-p P] [-C N] [-F] [-i] [-l] [--limit N]\n\
-  vx apply [--file F] [--dry-run]                                                    (V4A / anchored patch on stdin or --file)\n\
+  vx view <file> [symbol|@line|A..B,C..D] [--fold] [--hashes]  |  vx view <file:A..B> <file2?outline> ...\n\
+  vx search <regex> [path] [-g G]... [-p P] [-C N] [-F] [-i] [-l] [--limit N] [--hashes]\n\
+  vx xref <symbol> [def|refs|callers|callees|impact] [--path P] [--limit N]\n\
+  vx git [status|diff|blame|log] [path] [target] [--base REF] [--staged] [--stat] [--limit N]\n\
+  vx undo [steps] [path] [--list] [--dry-run] [--force]\n\
+  vx apply [--file F] [--dry-run] [--partial]                                        (V4A / anchored patch on stdin or --file)\n\
   vx replace <old> <new> [path] [-g G]... [-r] [--dry-run] [--expected N] [--all-files]\n\
-  vx edit <file> A#h[..B#h]|top|bottom|imports [--insert-after|--insert-before|--delete] [--text T|--file F]\n\
+  vx edit <file> A[..B]|top|bottom|imports [--insert-after|--insert-before|--delete] [--text T|--file F]\n\
   vx symbol <file> <name> [--replace|--insert-after|--delete] [--text T|--file F]\n\
   vx create <file> [--force] [--text T|--file F]\n\
-  vx ast '<pattern>' [-r '<rewrite>' [--dry-run]] [-l lang] [path]\n\
-  vx check [--raw] [--warnings] [--timeout S] [--dir D] [--cmd C | cmd args...]\n\
+  vx ast '<pattern>' [--inside P] [--has P] [--not P] [--kind K] [-r '<rewrite>' [--dry-run]] [-l lang] [path]\n\
+  vx check [--raw] [--warnings] [--focus changed] [--test-for FILE|SYM] [--timeout S] [--dir D] [--cmd C | cmd args...]\n\
   vx release [status|preflight|notes|bump|draft|publish|verify|activity] [patch|minor|major|prerelease|X.Y.Z] [--dry-run] [--skip-tests] [--write] [--changelog] [--notes-file F] [--publish] [--no-push] [--asset G]... [--only FILE]... [--json]\n\
   vx mcp [--workspace DIR] [--read-only]";
 

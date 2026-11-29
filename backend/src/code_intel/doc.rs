@@ -5,12 +5,20 @@ use xxhash_rust::xxh32::xxh32;
 
 use super::util::{missing_path_err, rel_of, resolve, resolve_existing};
 
+pub(crate) fn line_hash_u8(s: &str) -> u8 {
+    (xxh32(s.trim().as_bytes(), 0) & 0xff) as u8
+}
+
 pub fn line_hash(s: &str) -> String {
-    format!("{:02x}", xxh32(s.trim().as_bytes(), 0) & 0xff)
+    format!("{:02x}", line_hash_u8(s))
 }
 
 pub(crate) fn hl(n: usize, line: &str) -> String {
     format!("{}#{}|{}", n, line_hash(line), line)
+}
+
+pub(crate) fn plain_line(n: usize, line: &str) -> String {
+    format!("{n}|{line}")
 }
 
 pub(crate) struct Doc {
@@ -152,25 +160,37 @@ pub(crate) fn read_doc_smart(
     Ok((f, rel, doc, note))
 }
 
-pub(crate) fn parse_anchor(s: &str) -> Result<(usize, String), String> {
-    let bad = || format!("bad anchor `{s}` (expected like 189#a4, copied from view/search output, or a plain line number like 189)");
+/// Parse an anchor into `(1-based line, hex hash or "", optional @rN revision)`.
+pub(crate) fn parse_anchor_rev(s: &str) -> Result<(usize, String, Option<usize>), String> {
+    let bad = || format!("bad anchor `{s}` (expected like 189#a4, 189@r2, or a plain line number like 189)");
     // Accept anchors as printed by any vx tool: `12#a4`, `12#a4|code`, `110#5e-code` (search context),
-    // `> 12#a4|` (diagnostics), `[12#a4` / `12#a4]` (outline), `path/file.rs:12#a4` (search).
-    // A bare line number (`12`, `12|code`) is accepted too: its hash is empty here and filled from the
-    // live file by `fill_plain` (a hash-free anchor is only as safe as the line number is current).
-    let re = lazy_re!(r"^[>\[\s]*(?:[^\s:#]+:)?(\d+)(?:#([0-9a-fA-F]{2})(?:$|[|\-\]\s.])|(?:$|[|\]\s]))");
+    // `> 12#a4|` (diagnostics), `[12#a4` / `12#a4]` (outline), `path/file.rs:12#a4` (search),
+    // `12@r3` / `12@r3|code` (revision-pinned line number), or bare `12` / `12|code`.
+    let re = lazy_re!(
+        r"^[>\[\s]*(?:[^\s:#@]+:)?(\d+)(?:#([0-9a-fA-F]{2})(?:$|[|\-\]\s.])|@r(\d+)(?:$|[|\-\]\s.])|(?:$|[|\]\s]))"
+    );
     let c = re.captures(s.trim()).ok_or_else(bad)?;
     let n: usize = c[1].parse().map_err(|_| bad())?;
     if n == 0 {
         return Err(bad());
     }
-    Ok((n, c.get(2).map(|m| m.as_str().to_lowercase()).unwrap_or_default()))
+    let hash = c.get(2).map(|m| m.as_str().to_lowercase()).unwrap_or_default();
+    let rev = match c.get(3) {
+        Some(m) => Some(m.as_str().parse::<usize>().map_err(|_| bad())?),
+        None => None,
+    };
+    Ok((n, hash, rev))
 }
 
-/// The text after `|` in an anchor copied whole from `view` output (`12#ab|    let x = 1;`): a
+pub(crate) fn parse_anchor(s: &str) -> Result<(usize, String), String> {
+    let (n, h, _) = parse_anchor_rev(s)?;
+    Ok((n, h))
+}
+
+/// The text after `|` in an anchor copied whole from `view` output (`12#ab|    let x = 1;` or `12|    let x = 1;`): a
 /// free check of which line was meant when the hash alone fits several.
 pub(crate) fn anchor_snippet(raw: &str) -> Option<&str> {
-    let c = lazy_re!(r"^[>\[\s]*(?:[^\s:#]+:)?\d+#[0-9a-fA-F]{2}\|(.*)$").captures(raw.trim())?;
+    let c = lazy_re!(r"^[>\[\s]*(?:[^\s:#@]+:)?\d+(?:#[0-9a-fA-F]{2}|@r\d+)?\|(.*)$").captures(raw.trim())?;
     let m = c.get(1)?;
     let t = raw.trim()[m.start()..].trim();
     (!t.is_empty()).then_some(t)
@@ -226,6 +246,37 @@ pub(crate) fn fill_plain(
             a.0,
             doc.anchor(many[0])
         )),
+    }
+}
+
+/// Parse an anchor without prematurely filling plain line numbers with live hashes, so the edit
+/// journal can relocate plain line numbers and `@rN` revisions through earlier edits first.
+/// Returns `(1-based line, hex hash or "", optional @rN revision, optional |snippet)`.
+pub(crate) fn parse_anchor_raw_in_doc(
+    doc: &Doc,
+    rel: &str,
+    raw: &str,
+) -> Result<(usize, String, Option<usize>, Option<String>), String> {
+    match parse_anchor_rev(raw) {
+        Ok((n, h, rev)) => {
+            let snip = anchor_snippet(raw).map(str::to_string);
+            Ok((n, h, rev, snip))
+        }
+        Err(msg) => {
+            let digits: String = lazy_re!(r"^[>\[\s]*(?:[^\s:#@]+:)?(\d+)")
+                .captures(raw.trim())
+                .map(|c| c[1].to_string())
+                .unwrap_or_default();
+            if let Ok(line_no) = digits.parse::<usize>() {
+                if line_no >= 1 && !doc.lines.is_empty() {
+                    return Err(format!(
+                        "{msg} in {rel}. Current lines near {line_no}:\n{}",
+                        doc.snippet_near(line_no, 2)
+                    ));
+                }
+            }
+            Err(msg)
+        }
     }
 }
 

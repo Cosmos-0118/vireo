@@ -33,7 +33,7 @@ pub(crate) fn vx_args(kind: CliKind, ws: &Path, mode: PermMode) -> Vec<String> {
                 // Claude Code's shell tool is `PowerShell` or `Bash` on Windows (depending on setup) and `Bash` elsewhere.
                 let shell = if cfg!(windows) { "Bash(vx:*),PowerShell(vx:*)" } else { "Bash(vx:*)" };
                 args.push(match mode {
-                    PermMode::Ask => format!("{shell},mcp__vx__map,mcp__vx__view,mcp__vx__search"),
+                    PermMode::Ask => format!("{shell},mcp__vx__map,mcp__vx__view,mcp__vx__search,mcp__vx__xref,mcp__vx__git,mcp__vx__explore"),
                     PermMode::AutoEdit | PermMode::FullAccess => format!("{shell},mcp__vx__*"),
                 });
             }

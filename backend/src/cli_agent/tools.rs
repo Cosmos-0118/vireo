@@ -116,6 +116,7 @@ pub(crate) fn map_vx_mcp_tool(tool: &str, input: &Value, ws: &Path) -> (String, 
         // Empty path marks the turn opaque for checkpoints so every file in a multi-file patch/replace is captured.
         "apply" => ("edit_file".into(), json!({ "path": "" })),
         "replace" => ("edit_file".into(), json!({ "path": "" })),
+        "undo" => ("edit_file".into(), json!({ "path": p() })),
         "symbol" => {
             let mode = input["mode"].as_str().unwrap_or("read");
             let sym = input["symbol"].as_str().unwrap_or("");

@@ -276,7 +276,7 @@ pub fn preflight(ctx: &Ctx, target: &Ver, tests: bool) -> Report {
         let mut failure: Option<String> = None;
         let mut summary = String::new();
         for cmd in cmds {
-            let opts = CheckOpts { raw: false, warnings: false, dir: None, cwd: Some(ws.clone()), wait: None, job: None };
+            let opts = CheckOpts { cwd: Some(ws.clone()), ..Default::default() };
             match check(ws, cmd, 900, opts) {
                 Ok(r) if check_failed(&r) => {
                     // Environment hints (e.g. "MSVC build tools are not on PATH") name the real cause;

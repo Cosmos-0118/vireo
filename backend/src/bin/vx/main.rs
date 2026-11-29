@@ -170,6 +170,18 @@ fn flag_takes_value(cmd: &str, flag: &str) -> bool {
                 | "--asset"
                 | "--only"
                 | "-w"
+                | "--mode"
+                | "--base"
+                | "--target"
+                | "--steps"
+                | "--inside"
+                | "--has"
+                | "--not"
+                | "--kind"
+                | "--focus"
+                | "--test-for"
+                | "--action"
+                | "--job"
         ),
     }
 }
@@ -275,16 +287,20 @@ fn main() {
     }
 
     let allowed: &[&str] = match cmd {
-        "outline" | "view" => &[],
+        "outline" => &[],
+        "view" => &["--fold", "--hashes"],
         "map" => &["--dir"],
-        "search" => &["--glob", "--path", "--literal", "--ignore-case", "--context", "--files", "--limit"],
-        "apply" => &["--file", "--dry-run"],
+        "search" => &["--glob", "--path", "--literal", "--ignore-case", "--context", "--files", "--limit", "--hashes"],
+        "xref" => &["--mode", "--path", "--limit"],
+        "git" => &["--path", "--target", "--base", "--staged", "--stat", "--limit"],
+        "undo" => &["--steps", "--path", "--list", "--dry-run", "--force"],
+        "apply" => &["--file", "--dry-run", "--partial"],
         "replace" => &["--path", "--glob", "--regex", "--dry-run", "--expected", "--all-files", "--old-file", "--new-file"],
         "edit" => &["--text", "--file", "--delete", "--insert-after", "--insert-before"],
         "symbol" => &["--text", "--file", "--replace", "--insert-after", "--delete"],
         "create" => &["--text", "--file", "--force"],
-        "ast" => &["-r", "--rewrite", "-l", "--lang", "--dry-run"],
-        "check" => &["--cmd", "--timeout", "--raw", "--warnings", "--dir"],
+        "ast" => &["-r", "--rewrite", "-l", "--lang", "--dry-run", "--inside", "--has", "--not", "--kind"],
+        "check" => &["--cmd", "--timeout", "--raw", "--warnings", "--dir", "--focus", "--test-for", "--action", "--job"],
         "mcp" => &["--workspace", "--read-only"],
         "release" => &[
             "--version", "--dry-run", "--skip-tests", "--write", "--changelog", "--notes-file", "--publish", "--no-push",
@@ -370,9 +386,11 @@ fn main() {
             if pos.is_empty() {
                 fail(&format!("missing <file>\n{USAGE}"));
             }
+            let fold = has("--fold");
+            let hashes = has("--hashes");
             if pos.len() == 1 {
                 let (p, t) = code_intel::split_view_spec(&pos[0]);
-                ("view", json!({ "path": p, "target": t, "cwd": cwd_s }))
+                ("view", json!({ "path": p, "target": t, "cwd": cwd_s, "fold": fold, "hashes": hashes }))
             } else {
                 // `view a.rs 10..20 40..50` / `view a.rs Foo Bar`: when no later argument is a file
                 // (or a `file:target` spec), they are targets inside the first file.
@@ -383,9 +401,9 @@ fn main() {
                         t.is_none() && !cwd.join(p).is_file() && !ws.join(p).is_file()
                     });
                 if rest_are_targets {
-                    ("view", json!({ "path": pos[0], "target": pos[1..].join(","), "cwd": cwd_s }))
+                    ("view", json!({ "path": pos[0], "target": pos[1..].join(","), "cwd": cwd_s, "fold": fold, "hashes": hashes }))
                 } else {
-                    ("view", json!({ "specs": pos, "cwd": cwd_s }))
+                    ("view", json!({ "specs": pos, "cwd": cwd_s, "fold": fold, "hashes": hashes }))
                 }
             }
         }
@@ -412,6 +430,60 @@ fn main() {
                     "context": flag_val(&["--context"]).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
                     "files_only": has("--files"),
                     "limit": flag_val(&["--limit"]).and_then(|v| v.parse::<u64>().ok()).unwrap_or(80),
+                    "hashes": has("--hashes"),
+                }),
+            )
+        }
+        "xref" => {
+            let sym = need(0, "<symbol>");
+            let mode = flag_val(&["--mode"]).or_else(|| pos.get(1).cloned()).unwrap_or_else(|| "refs".into());
+            let path = flag_val(&["--path"]).or_else(|| pos.get(2).cloned());
+            (
+                "xref",
+                json!({
+                    "symbol": sym,
+                    "mode": mode,
+                    "path": path,
+                    "cwd": cwd_s,
+                    "limit": flag_val(&["--limit"]).and_then(|v| v.parse::<u64>().ok()).unwrap_or(80),
+                }),
+            )
+        }
+        "git" => {
+            let action = pos.first().cloned().unwrap_or_else(|| "status".into());
+            let path = flag_val(&["--path"]).or_else(|| pos.get(1).cloned());
+            let target = flag_val(&["--target"]).or_else(|| pos.get(2).cloned());
+            (
+                "git",
+                json!({
+                    "action": action,
+                    "path": path,
+                    "target": target,
+                    "base": flag_val(&["--base"]),
+                    "staged": has("--staged"),
+                    "stat": has("--stat"),
+                    "limit": flag_val(&["--limit"]).and_then(|v| v.parse::<u64>().ok()).unwrap_or(15),
+                    "cwd": cwd_s,
+                }),
+            )
+        }
+        "undo" => {
+            let steps = flag_val(&["--steps"])
+                .or_else(|| pos.first().filter(|p| p.chars().all(|c| c.is_ascii_digit())).cloned())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1);
+            let path = flag_val(&["--path"]).or_else(|| {
+                pos.iter().find(|p| !p.chars().all(|c| c.is_ascii_digit())).cloned()
+            });
+            (
+                "undo",
+                json!({
+                    "steps": steps,
+                    "path": path,
+                    "list": has("--list"),
+                    "dry_run": has("--dry-run"),
+                    "force": has("--force"),
+                    "cwd": cwd_s,
                 }),
             )
         }
@@ -425,7 +497,7 @@ fn main() {
             if patch.trim().is_empty() {
                 fail("Error: empty patch (nothing on stdin and no --file). See `vx help apply`.");
             }
-            ("apply", json!({ "patch": patch, "cwd": cwd_s, "dry_run": has("--dry-run") }))
+            ("apply", json!({ "patch": patch, "cwd": cwd_s, "dry_run": has("--dry-run"), "partial": has("--partial") }))
         }
         "replace" => {
             let mut pi = 0usize;
@@ -504,9 +576,13 @@ fn main() {
         "ast" => (
             "ast",
             json!({
-                "pattern": need(0, "<pattern>"),
+                "pattern": pos.first().cloned().unwrap_or_default(),
                 "lang": flag_val(&["-l", "--lang"]),
                 "rewrite": flag_val(&["-r", "--rewrite"]),
+                "inside": flag_val(&["--inside"]),
+                "has": flag_val(&["--has"]),
+                "not": flag_val(&["--not"]),
+                "kind": flag_val(&["--kind"]),
                 "path": pos.get(1).map(|p| abs(p)),
                 "dry_run": has("--dry-run"),
             }),
@@ -522,6 +598,10 @@ fn main() {
                     "timeout": flag_val(&["--timeout"]).and_then(|t| t.parse::<u64>().ok()),
                     "raw": has("--raw"),
                     "warnings": has("--warnings"),
+                    "focus": flag_val(&["--focus"]),
+                    "test_for": flag_val(&["--test-for"]),
+                    "action": flag_val(&["--action"]),
+                    "job": flag_val(&["--job"]),
                 }),
             )
         }
@@ -674,7 +754,11 @@ mod vx_tests {
             names.contains(&"view")
                 && names.contains(&"apply")
                 && names.contains(&"replace")
-                && names.contains(&"check"),
+                && names.contains(&"check")
+                && names.contains(&"xref")
+                && names.contains(&"git")
+                && names.contains(&"explore")
+                && names.contains(&"undo"),
             "{names:?}"
         );
 
@@ -685,7 +769,16 @@ mod vx_tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert!(!ro_names.contains(&"apply") && !ro_names.contains(&"replace") && ro_names.contains(&"view"), "{ro_names:?}");
+        assert!(
+            !ro_names.contains(&"apply")
+                && !ro_names.contains(&"replace")
+                && !ro_names.contains(&"undo")
+                && ro_names.contains(&"view")
+                && ro_names.contains(&"xref")
+                && ro_names.contains(&"git")
+                && ro_names.contains(&"explore"),
+            "{ro_names:?}"
+        );
 
         let v = handle_mcp_request(
             &ws,

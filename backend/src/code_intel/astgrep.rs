@@ -2,7 +2,7 @@
 //! are already linked for outlines and symbol edits. This replaces shelling out to a separate
 //! ~55 MB `ast-grep.exe`; the external CLI is only used for languages not built in.
 
-use ast_grep_core::matcher::PatternBuilder;
+use ast_grep_core::matcher::{KindMatcher, MatcherExt, PatternBuilder};
 use ast_grep_core::replacer::TemplateFix;
 use ast_grep_core::tree_sitter::{LanguageExt, StrDoc, TSLanguage};
 use ast_grep_core::{Language, Pattern, PatternError};
@@ -10,13 +10,24 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use super::doc::{line_hash, Doc};
+use super::journal::{self, UndoEntry};
+use super::patch_parse::{AnchorKind, FileOp, Hunk};
 use super::symbols::{lang_for, ts_language, Lang};
 use super::util::{ignored_dir, rel_of};
 
 /// Files larger than this are skipped (minified bundles, generated code).
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-/// One file's result: (relative path, matches as (line, text), edits written).
-type FileHits = (String, Vec<(usize, String)>, usize);
+/// One file's result: (relative path, matches as (line, text), edits written, optional staged FileOp).
+type FileHits = (String, Vec<(usize, String)>, usize, Option<FileOp>);
+
+#[derive(Clone, Default, Debug)]
+pub(crate) struct AstFilters<'a> {
+    pub inside: Option<&'a str>,
+    pub has: Option<&'a str>,
+    pub not: Option<&'a str>,
+    pub kind: Option<&'a str>,
+}
 
 #[derive(Clone, Copy)]
 struct SgLang(Lang);
@@ -115,36 +126,103 @@ pub(crate) struct Outcome {
     pub matches: Vec<Match>,
     /// Files rewritten, with the number of replacements in each (empty unless rewriting).
     pub rewritten: Vec<(String, usize)>,
+    /// Staged FileOps when `stage_only` is true (e.g. `ast { rewrite, dry_run: true }`).
+    pub staged_ops: Vec<FileOp>,
 }
 
-/// Search (and optionally rewrite) `target` (a file or directory inside `ws`).
+struct CompiledLang {
+    lang: Lang,
+    pat: Option<Pattern>,
+    kind_matcher: Option<KindMatcher>,
+    kind_filter: Option<String>,
+    inside: Option<Pattern>,
+    has: Option<Pattern>,
+    not: Option<Pattern>,
+    fix: Option<TemplateFix>,
+}
+
+/// Search (and optionally rewrite or stage rewrites) `target` (a file or directory inside `ws`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     ws: &Path,
     target: &Path,
     langs: &[Lang],
     pattern: &str,
     rewrite: Option<&str>,
+    filters: &AstFilters<'_>,
+    stage_only: bool,
 ) -> Result<Outcome, String> {
+    let pat_str = pattern.trim();
+    let kind_str = filters.kind.map(str::trim).filter(|k| !k.is_empty());
+    if pat_str.is_empty() && kind_str.is_none() {
+        return Err("empty pattern (provide `pattern` or `kind`)".into());
+    }
+    let compile_opt = |opt: Option<&str>, l: Lang, label: &str| -> Result<Option<Pattern>, String> {
+        let Some(s) = opt.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
+        Pattern::try_new(s, SgLang(l))
+            .map(Some)
+            .map_err(|e| format!("invalid `{label}` pattern: {e}"))
+    };
+
     // Compile the pattern once per language; a pattern that parses in no requested language is
     // a user error worth reporting.
-    let mut compiled: Vec<(Lang, Pattern, Option<TemplateFix>)> = Vec::new();
+    let mut compiled: Vec<CompiledLang> = Vec::new();
     let mut first_err = None;
     for &l in langs {
-        match Pattern::try_new(pattern, SgLang(l)) {
-            Ok(p) => {
-                let fix = match rewrite {
-                    Some(r) => Some(
-                        TemplateFix::try_new(r, &SgLang(l))
-                            .map_err(|e| format!("invalid rewrite: {e}"))?,
-                    ),
-                    None => None,
-                };
-                compiled.push((l, p, fix));
+        let pat = if !pat_str.is_empty() {
+            match Pattern::try_new(pat_str, SgLang(l)) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    first_err.get_or_insert(e.to_string());
+                    continue;
+                }
             }
+        } else {
+            None
+        };
+        let kind_matcher = if pat.is_none() {
+            kind_str.map(|k| KindMatcher::new(k, SgLang(l)))
+        } else {
+            None
+        };
+        let inside = match compile_opt(filters.inside, l, "inside") {
+            Ok(p) => p,
             Err(e) => {
-                first_err.get_or_insert(e.to_string());
+                first_err.get_or_insert(e);
+                continue;
             }
-        }
+        };
+        let has = match compile_opt(filters.has, l, "has") {
+            Ok(p) => p,
+            Err(e) => {
+                first_err.get_or_insert(e);
+                continue;
+            }
+        };
+        let not = match compile_opt(filters.not, l, "not") {
+            Ok(p) => p,
+            Err(e) => {
+                first_err.get_or_insert(e);
+                continue;
+            }
+        };
+        let fix = match rewrite {
+            Some(r) => Some(
+                TemplateFix::try_new(r, &SgLang(l))
+                    .map_err(|e| format!("invalid rewrite: {e}"))?,
+            ),
+            None => None,
+        };
+        compiled.push(CompiledLang {
+            lang: l,
+            pat,
+            kind_matcher,
+            kind_filter: kind_str.map(str::to_string),
+            inside,
+            has,
+            not,
+            fix,
+        });
     }
     if compiled.is_empty() {
         return Err(format!(
@@ -153,11 +231,11 @@ pub(crate) fn run(
         ));
     }
 
-    let files = collect_files(target, &compiled.iter().map(|c| c.0).collect::<Vec<_>>());
+    let files = collect_files(target, &compiled.iter().map(|c| c.lang).collect::<Vec<_>>());
     let results: Mutex<Vec<FileHits>> = Mutex::new(Vec::new());
     let write_err: Mutex<Option<String>> = Mutex::new(None);
-    // (path, original text) of every file already rewritten, so a later failure can undo them.
-    let written: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    // (path, rel, original text, new text) of every file rewritten, for rollback + journal + undo.
+    let written: Mutex<Vec<(PathBuf, String, String, String)>> = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -168,15 +246,19 @@ pub(crate) fn run(
             let (compiled, results, write_err, written) = (&compiled, &results, &write_err, &written);
             s.spawn(move || {
                 for (path, lang) in part {
-                    let Some((_, pat, fix)) = compiled.iter().find(|c| c.0 == *lang) else {
+                    let Some(spec) = compiled.iter().find(|c| c.lang == *lang) else {
                         continue;
                     };
                     let Ok(src) = std::fs::read_to_string(path) else {
                         continue;
                     };
                     let rel = rel_of(ws, path);
-                    match scan_file(&src, *lang, pat, fix.as_ref()) {
-                        Some((found, Some(new_src), edits)) => {
+                    match scan_file(&rel, &src, spec, stage_only) {
+                        Some((found, Some(new_src), edits, staged)) => {
+                            if stage_only {
+                                results.lock().unwrap().push((rel, found, 0, staged));
+                                continue;
+                            }
                             if write_err.lock().unwrap().is_some() {
                                 continue; // a write already failed: stop touching files
                             }
@@ -187,10 +269,12 @@ pub(crate) fn run(
                                     .get_or_insert(format!("cannot write {rel}: {e}"));
                                 continue;
                             }
-                            written.lock().unwrap().push((path.clone(), src.clone()));
-                            results.lock().unwrap().push((rel, found, edits));
+                            written.lock().unwrap().push((path.clone(), rel.clone(), src.clone(), new_src));
+                            results.lock().unwrap().push((rel, found, edits, None));
                         }
-                        Some((found, None, _)) => results.lock().unwrap().push((rel, found, 0)),
+                        Some((found, None, _, staged)) => {
+                            results.lock().unwrap().push((rel, found, 0, staged));
+                        }
                         None => {}
                     }
                 }
@@ -200,20 +284,38 @@ pub(crate) fn run(
     if let Some(e) = write_err.into_inner().unwrap() {
         let undone = written.into_inner().unwrap();
         let n = undone.len();
-        for (p, original) in undone {
+        for (p, _, original, _) in undone {
             let _ = std::fs::write(p, original.as_bytes());
         }
         return Err(if n > 0 { format!("{e}; rolled back {n} file(s) already rewritten") } else { e });
+    }
+    let written = written.into_inner().unwrap();
+    if !written.is_empty() {
+        let mut undo_files: Vec<UndoEntry> = Vec::with_capacity(written.len());
+        for (p, rel, old_s, new_s) in written {
+            journal::record(&p, &old_s, &new_s, None);
+            undo_files.push(UndoEntry {
+                full: p,
+                rel,
+                before: Some(old_s.into_bytes()),
+                after: Some(new_s.into_bytes()),
+            });
+        }
+        journal::record_undo(ws, format!("ast rewrite ({} file(s))", undo_files.len()), undo_files);
     }
     let mut results = results.into_inner().unwrap();
     results.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Outcome {
         matches: Vec::new(),
         rewritten: Vec::new(),
+        staged_ops: Vec::new(),
     };
-    for (rel, found, edits) in results {
+    for (rel, found, edits, staged) in results {
         if edits > 0 {
             out.rewritten.push((rel.clone(), edits));
+        }
+        if let Some(op) = staged {
+            out.staged_ops.push(op);
         }
         out.matches
             .extend(found.into_iter().map(|(l, t)| (rel.clone(), l, t)));
@@ -221,57 +323,182 @@ pub(crate) fn run(
     Ok(out)
 }
 
-/// Matches in one file as `(line, source line)`, plus the rewritten text and edit count when a
-/// rewrite applies. `None` when nothing matched.
+fn passes_filters<D: ast_grep_core::Doc>(m: &ast_grep_core::NodeMatch<'_, D>, spec: &CompiledLang) -> bool {
+    if let Some(ref k) = spec.kind_filter {
+        if m.kind().as_ref() != k.as_str() {
+            return false;
+        }
+    }
+    if let Some(ref inside) = spec.inside {
+        if !m.ancestors().any(|anc| inside.match_node(anc).is_some()) {
+            return false;
+        }
+    }
+    if let Some(ref has) = spec.has {
+        if m.find(has).is_none() {
+            return false;
+        }
+    }
+    if let Some(ref not) = spec.not {
+        if not.match_node(m.get_node().clone()).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Convert sorted non-overlapping byte edits into anchored line-level `Hunk`s for `patch_id` staging.
+fn edits_to_staged_op(rel: &str, src: &str, edits: &[ast_grep_core::source::Edit<String>]) -> Option<FileOp> {
+    if edits.is_empty() {
+        return None;
+    }
+    let doc = Doc::parse(src);
+    if doc.lines.is_empty() {
+        return None;
+    }
+    // Build byte start offset of each line in `src`.
+    let mut starts: Vec<usize> = Vec::with_capacity(doc.lines.len() + 1);
+    let mut off = 0usize;
+    for (l, e) in doc.lines.iter().zip(&doc.ends) {
+        starts.push(off);
+        off += l.len() + e.len();
+    }
+    starts.push(off);
+    let row_of = |pos: usize| -> usize {
+        starts.partition_point(|&s| s <= pos).saturating_sub(1).min(doc.lines.len() - 1)
+    };
+
+    // Group edits whose line ranges touch or overlap so each group becomes one anchored hunk.
+    let mut groups: Vec<(usize, usize, Vec<&ast_grep_core::source::Edit<String>>)> = Vec::new();
+    for e in edits {
+        let r0 = row_of(e.position);
+        let end_pos = (e.position + e.deleted_length.max(1)).saturating_sub(1).min(src.len().saturating_sub(1));
+        let r1 = row_of(end_pos).max(r0);
+        if let Some(last) = groups.last_mut() {
+            if r0 <= last.1 {
+                last.1 = last.1.max(r1);
+                last.2.push(e);
+                continue;
+            }
+        }
+        groups.push((r0, r1, vec![e]));
+    }
+
+    let src_bytes = src.as_bytes();
+    let mut hunks: Vec<Hunk> = Vec::with_capacity(groups.len());
+    for (r0, r1, grp) in groups {
+        let span_start = starts[r0];
+        let span_end = starts[r1] + doc.lines[r1].len();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cur = span_start;
+        for e in grp {
+            if e.position < cur || e.position + e.deleted_length > span_end {
+                continue;
+            }
+            buf.extend_from_slice(&src_bytes[cur..e.position]);
+            buf.extend_from_slice(&e.inserted_text);
+            cur = e.position + e.deleted_length;
+        }
+        buf.extend_from_slice(&src_bytes[cur..span_end]);
+        let Ok(replaced) = String::from_utf8(buf) else { continue };
+        let new_lines: Vec<String> = replaced.replace("\r\n", "\n").split('\n').map(str::to_string).collect();
+        let s_anc = (r0 + 1, line_hash(&doc.lines[r0]), None);
+        let e_anc = (r1 + 1, line_hash(&doc.lines[r1]), None);
+        let header = if r0 == r1 {
+            format!("@@ {}", doc.anchor(r0))
+        } else {
+            format!("@@ {}..{}", doc.anchor(r0), doc.anchor(r1))
+        };
+        hunks.push(Hunk::Anchored {
+            kind: AnchorKind::Replace,
+            start: s_anc,
+            end: e_anc,
+            new: new_lines,
+            header,
+        });
+    }
+    (!hunks.is_empty()).then(|| FileOp::Update { path: rel.to_string(), move_to: None, hunks })
+}
+
+/// Matches in one file as `(line, source line)`, plus the rewritten text, edit count, and optional
+/// staged `FileOp` when `stage_only` is true. `None` when nothing matched.
 #[allow(clippy::type_complexity)]
 fn scan_file(
+    rel: &str,
     src: &str,
-    lang: Lang,
-    pat: &Pattern,
-    fix: Option<&TemplateFix>,
-) -> Option<(Vec<(usize, String)>, Option<String>, usize)> {
-    let root = ast_grep_core::AstGrep::new(src, SgLang(lang));
+    spec: &CompiledLang,
+    stage_only: bool,
+) -> Option<(Vec<(usize, String)>, Option<String>, usize, Option<FileOp>)> {
+    let root = ast_grep_core::AstGrep::new(src, SgLang(spec.lang));
     let node = root.root();
     let lines: Vec<&str> = src.lines().collect();
-    let found: Vec<(usize, String)> = node
-        .find_all(pat)
-        .map(|m| {
+
+    let mut found: Vec<(usize, String)> = Vec::new();
+    let mut edits: Vec<ast_grep_core::source::Edit<String>> = Vec::new();
+
+    if let Some(ref pat) = spec.pat {
+        for m in node.find_all(pat) {
+            if !passes_filters(&m, spec) {
+                continue;
+            }
             let row = m.start_pos().line();
-            (row + 1, lines.get(row).copied().unwrap_or("").to_string())
-        })
-        .collect();
+            found.push((row + 1, lines.get(row).copied().unwrap_or("").to_string()));
+            if let Some(ref fix) = spec.fix {
+                edits.push(m.replace_by(fix));
+            }
+        }
+    } else if let Some(ref km) = spec.kind_matcher {
+        for m in node.find_all(km) {
+            if !passes_filters(&m, spec) {
+                continue;
+            }
+            let row = m.start_pos().line();
+            found.push((row + 1, lines.get(row).copied().unwrap_or("").to_string()));
+            if let Some(ref fix) = spec.fix {
+                edits.push(m.replace_by(fix));
+            }
+        }
+    }
+
     if found.is_empty() {
         return None;
     }
-    let Some(fix) = fix else {
-        return Some((found, None, 0));
-    };
-    let mut edits = node.replace_all(pat, fix);
-    if edits.is_empty() {
-        return Some((found, None, 0));
+    if spec.fix.is_none() || edits.is_empty() {
+        return Some((found, None, 0, None));
     }
     edits.sort_by_key(|e| e.position);
+    // Filter out overlapping edits cleanly (nested matches when a pattern matches inside itself).
+    let mut non_overlapping: Vec<ast_grep_core::source::Edit<String>> = Vec::with_capacity(edits.len());
+    let mut last = 0usize;
+    for e in edits {
+        if e.position < last || e.position + e.deleted_length > src.len() {
+            continue;
+        }
+        last = e.position + e.deleted_length;
+        non_overlapping.push(e);
+    }
+    if stage_only {
+        let staged = edits_to_staged_op(rel, src, &non_overlapping);
+        return Some((found, None, 0, staged));
+    }
     // Single forward pass over the sorted, non-overlapping edits: O(S + E), not a memmove of the
     // file tail per edit.
     let src_bytes = src.as_bytes();
-    let n = edits.len();
+    let n = non_overlapping.len();
     let mut bytes = Vec::with_capacity(src_bytes.len() + src_bytes.len() / 8);
-    let mut last = 0usize;
-    for e in edits {
-        if e.position < last || e.position + e.deleted_length > src_bytes.len() {
-            continue; // overlapping edit (ast-grep never emits these)
-        }
-        bytes.extend_from_slice(&src_bytes[last..e.position]);
+    let mut cur = 0usize;
+    for e in non_overlapping {
+        bytes.extend_from_slice(&src_bytes[cur..e.position]);
         bytes.extend_from_slice(&e.inserted_text);
-        last = e.position + e.deleted_length;
+        cur = e.position + e.deleted_length;
     }
-    bytes.extend_from_slice(&src_bytes[last..]);
+    bytes.extend_from_slice(&src_bytes[cur..]);
     let mut new_src = String::from_utf8(bytes).ok()?;
     if src.contains("\r\n") {
         // Keep CRLF files CRLF: rewrites are templated with bare `\n`.
         new_src = new_src.replace("\r\n", "\n").replace('\n', "\r\n");
     }
-    Some((found, (new_src != src).then_some(new_src), n))
+    Some((found, (new_src != src).then_some(new_src), n, None))
 }
 
 /// Source files under `target` in the requested languages, honoring .gitignore / .ignore and

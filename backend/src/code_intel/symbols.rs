@@ -2,12 +2,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use tree_sitter::{Language, Node, Parser};
 
 use super::doc::{line_hash, read_doc_smart, splice, text_to_lines, Doc};
 use super::edit::finish_edit;
-use super::util::{command, find_path_candidates, ignored_dir, missing_path_err, rel_of, resolve, run_capture, with_note};
-use super::view::{show_line, MAX_VIEW_BYTES, MAX_VIEW_LINES};
+use super::util::{
+    command, find_path_candidates, ignored_dir, missing_path_err, norm_slashes, output_budget,
+    rel_of, resolve, run_capture, with_note,
+};
+use super::view::{show_line, MAX_VIEW_LINES};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -92,7 +97,7 @@ pub(crate) fn ts_language(l: Lang) -> Language {
     }
 }
 
-fn parse_tree(l: Lang, src: &str) -> Option<tree_sitter::Tree> {
+pub(crate) fn parse_tree(l: Lang, src: &str) -> Option<tree_sitter::Tree> {
     // One parser per language per thread: allocating + configuring a C parser for every file
     // dominated repo_map on large repos.
     thread_local! {
@@ -634,6 +639,13 @@ pub fn symbols(lang: Lang, src: &str) -> Vec<Sym> {
     w.out
 }
 
+/// Innermost symbol enclosing 0-based `row0` (smallest span wins).
+pub(crate) fn enclosing_symbol(syms: &[Sym], row0: usize) -> Option<&Sym> {
+    syms.iter()
+        .filter(|s| s.start <= row0 && row0 <= s.end)
+        .min_by_key(|s| (s.end - s.start, usize::MAX - s.depth))
+}
+
 pub(crate) fn qualified(s: &Sym) -> String {
     match &s.container {
         Some(c) => format!("{c}::{}", s.name),
@@ -767,10 +779,30 @@ fn markdown_outline(rel: &str, doc: &Doc) -> String {
 }
 
 pub fn outline(ws: &Path, path: &str, cwd: Option<&Path>) -> Result<String, String> {
+    outline_budget(ws, path, cwd, output_budget())
+}
+
+pub(crate) fn outline_budget(ws: &Path, path: &str, cwd: Option<&Path>, budget: usize) -> Result<String, String> {
     let (_, rel, doc, note) = read_doc_smart(ws, path, cwd)?;
     let prefix = note.map(|n| format!("{n}\n")).unwrap_or_default();
     if rel.to_lowercase().ends_with(".md") || rel.to_lowercase().ends_with(".markdown") {
-        return Ok(format!("{prefix}{}", markdown_outline(&rel, &doc)));
+        let full = format!("{prefix}{}", markdown_outline(&rel, &doc));
+        if full.len() <= budget {
+            return Ok(full);
+        }
+        let mut clipped = String::new();
+        let mut shown = 0usize;
+        let total = full.lines().count();
+        for line in full.lines() {
+            if shown > 0 && clipped.len() + line.len() + 64 > budget {
+                clipped.push_str(&format!("…[{} more headings omitted; narrow with view {rel}:A..B]\n", total.saturating_sub(shown)));
+                break;
+            }
+            clipped.push_str(line);
+            clipped.push('\n');
+            shown += 1;
+        }
+        return Ok(clipped);
     }
     let Some(lang) = lang_for(&rel).filter(|l| *l != Lang::Json) else {
         return Err(format!("no outline support for {rel}; use view"));
@@ -780,15 +812,48 @@ pub fn outline(ws: &Path, path: &str, cwd: Option<&Path>) -> Result<String, Stri
     let mut out = format!("{prefix}# {rel} ({} lines)\n", doc.lines.len());
     if syms.is_empty() {
         out.push_str("(no symbols found)\n");
+        return Ok(out);
     }
-    for s in &syms {
-        out.push_str(&format!(
+    let fmt_sym = |s: &Sym| {
+        format!(
             "{}[{}..{}] {}\n",
             "  ".repeat(s.depth),
             doc.anchor(s.start),
             doc.anchor(s.end),
             s.sig
-        ));
+        )
+    };
+    // Fast path: everything fits under budget.
+    let mut all = out.clone();
+    let mut overflow = false;
+    for s in &syms {
+        let line = fmt_sym(s);
+        if all.len() + line.len() > budget {
+            overflow = true;
+            break;
+        }
+        all.push_str(&line);
+    }
+    if !overflow {
+        return Ok(all);
+    }
+    // File has hundreds of symbols: prioritize depth 0/1 symbols first, summarizing omitted inner ranges.
+    let top: Vec<&Sym> = syms.iter().filter(|s| s.depth <= 1).collect();
+    let omitted_deep = syms.len() - top.len();
+    let mut shown = 0usize;
+    for s in &top {
+        let line = fmt_sym(s);
+        if shown > 0 && out.len() + line.len() + 96 > budget {
+            let rem = top.len() - shown;
+            let deep_note = if omitted_deep > 0 { format!(" (+{omitted_deep} deeper)") } else { String::new() };
+            out.push_str(&format!("…[{rem} more top-level symbols{deep_note} omitted; view {rel}:{}..{}]\n", s.start + 1, doc.lines.len()));
+            return Ok(out);
+        }
+        out.push_str(&line);
+        shown += 1;
+    }
+    if omitted_deep > 0 {
+        out.push_str(&format!("…[{omitted_deep} nested symbols omitted to stay within budget; use view {rel}:<Symbol>]\n"));
     }
     Ok(out)
 }
@@ -822,10 +887,11 @@ pub fn symbol_op(
     cwd: Option<&Path>,
 ) -> Result<String, String> {
     let (full, rel, doc, note) = read_doc_smart(ws, path, cwd)?;
-    symbol_op_doc(full, rel, doc, symbol, mode, new_code).map(|out| with_note(note, out))
+    symbol_op_doc(ws, full, rel, doc, symbol, mode, new_code).map(|out| with_note(note, out))
 }
 
 fn symbol_op_doc(
+    ws: &Path,
     full: PathBuf,
     rel: String,
     mut doc: Doc,
@@ -839,20 +905,30 @@ fn symbol_op_doc(
     let s = find_symbol(&syms, symbol)?.clone();
     let (r0, r1) = (s.start, s.end);
     if matches!(mode, "" | "read") {
-        let mut out = format!("# {rel} {} lines {}..{}\n", qualified(&s), r0 + 1, r1 + 1);
+        let budget = output_budget();
+        let mut shown_rows: Vec<usize> = Vec::new();
+        let mut body = String::new();
+        let body_budget = budget.saturating_sub(rel.len() + 80).max(512);
         for i in r0..=r1.min(r0 + MAX_VIEW_LINES - 1) {
             let line = show_line(&doc, i);
-            if i > r0 && out.len() + line.len() > MAX_VIEW_BYTES {
-                out.push_str(&format!("…[{} more lines; continue with {rel}:{}..{}]\n", r1 + 1 - i, i + 1, r1 + 1));
-                return Ok(out);
+            if i > r0 && body.len() + line.len() + 80 > body_budget {
+                body.push_str(&format!("…[{} more lines; continue with {rel}:{}..{}]\n", r1 + 1 - i, i + 1, r1 + 1));
+                let rev_tag = super::journal::note_shown(&full, &doc, &shown_rows)
+                    .map(|r| format!(" @r{r}"))
+                    .unwrap_or_default();
+                return Ok(format!("# {rel}{rev_tag} {} lines {}..{}\n{body}", qualified(&s), r0 + 1, r1 + 1));
             }
-            out.push_str(&line);
-            out.push('\n');
+            shown_rows.push(i);
+            body.push_str(&line);
+            body.push('\n');
         }
         if r1 + 1 > r0 + MAX_VIEW_LINES {
-            out.push_str(&format!("…[{} more lines; continue with {rel}:{}..{}]\n", r1 + 1 - (r0 + MAX_VIEW_LINES), r0 + MAX_VIEW_LINES + 1, r1 + 1));
+            body.push_str(&format!("…[{} more lines; continue with {rel}:{}..{}]\n", r1 + 1 - (r0 + MAX_VIEW_LINES), r0 + MAX_VIEW_LINES + 1, r1 + 1));
         }
-        return Ok(out);
+        let rev_tag = super::journal::note_shown(&full, &doc, &shown_rows)
+            .map(|r| format!(" @r{r}"))
+            .unwrap_or_default();
+        return Ok(format!("# {rel}{rev_tag} {} lines {}..{}\n{body}", qualified(&s), r0 + 1, r1 + 1));
     }
     let before = syntax_errors(Some(lang), &text);
     let mut new_lines = text_to_lines(new_code);
@@ -865,12 +941,12 @@ fn symbol_op_doc(
             let (k, removed) = (new_lines.len(), r1 - r0 + 1 - kept);
             splice(&mut doc, r0 + kept, removed, new_lines);
             let note = if kept > 0 { format!(" Kept {kept} leading doc/attribute line(s) your new_code did not restate.") } else { String::new() };
-            finish_edit(&full, &rel, &doc, Some(lang), before, Some((r0 + kept, r0 + kept + k - 1)), format!("Replaced {} in {rel} (lines {}..{}, +{k} -{removed}).{note}", qualified(&s), r0 + kept + 1, r1 + 1))
+            finish_edit(ws, &full, &rel, &doc, Some(lang), before, Some((r0 + kept, r0 + kept + k - 1)), format!("Replaced {} in {rel} (lines {}..{}, +{k} -{removed}).{note}", qualified(&s), r0 + kept + 1, r1 + 1))
         }
         "delete" => {
             let removed = r1 - r0 + 1;
             splice(&mut doc, r0, removed, Vec::new());
-            finish_edit(&full, &rel, &doc, Some(lang), before, None, format!("Deleted {} from {rel} (-{removed} lines).", qualified(&s)))
+            finish_edit(ws, &full, &rel, &doc, Some(lang), before, None, format!("Deleted {} from {rel} (-{removed} lines).", qualified(&s)))
         }
         "insert_after" => {
             if new_lines.is_empty() {
@@ -881,7 +957,7 @@ fn symbol_op_doc(
             }
             let k = new_lines.len();
             splice(&mut doc, r1 + 1, 0, new_lines);
-            finish_edit(&full, &rel, &doc, Some(lang), before, Some((r1 + 1, r1 + k)), format!("Inserted {k} line(s) after {} in {rel}.", qualified(&s)))
+            finish_edit(ws, &full, &rel, &doc, Some(lang), before, Some((r1 + 1, r1 + k)), format!("Inserted {k} line(s) after {} in {rel}.", qualified(&s)))
         }
         other => Err(format!("unknown symbol mode `{other}` (read|replace|insert_after|delete)")),
     }
@@ -918,7 +994,7 @@ pub(crate) fn is_test_path(rel: &str) -> bool {
 
 /// Workspace-relative files with uncommitted changes (modified, staged or untracked). Cached on the
 /// git index mtime plus a short TTL so repeated `map` calls in a long-lived `vx mcp` stay free.
-fn dirty_files(ws: &Path) -> HashSet<String> {
+pub(crate) fn dirty_files(ws: &Path) -> HashSet<String> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant, SystemTime};
     type Cache = Option<(PathBuf, Option<SystemTime>, Instant, HashSet<String>)>;
@@ -1028,6 +1104,175 @@ fn manifest_syms(rel: &str, text: &str) -> Vec<Sym> {
     out
 }
 
+#[derive(Clone)]
+pub(crate) struct IndexedFile {
+    pub rel: String,
+    pub nlines: usize,
+    pub syms: Vec<Sym>,
+    /// Hashes of every identifier in the file (not the strings: keeps memory flat on big repos).
+    pub idents: HashSet<u64>,
+    /// Project/UI manifest (`.csproj`, `.xaml`, `Cargo.toml`, ...): listed below the code files.
+    pub manifest: bool,
+}
+
+#[derive(Clone)]
+struct CachedFile {
+    len: u64,
+    mtime: Option<SystemTime>,
+    nlines: usize,
+    syms: Vec<Sym>,
+    idents: HashSet<u64>,
+    manifest: bool,
+}
+
+const MAX_INDEX_CACHE: usize = 8_000;
+
+fn file_index_cache() -> &'static Mutex<HashMap<String, CachedFile>> {
+    static C: OnceLock<Mutex<HashMap<String, CachedFile>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn hash_ident(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// Incremental, parallel workspace symbol & identifier index. Unchanged files `(len, mtime)` hit
+/// the in-memory cache with zero disk reads or tree-sitter parses; new/modified files parse in
+/// parallel across CPU cores.
+pub(crate) fn scan_workspace_index(ws: &Path, root: &Path) -> Vec<IndexedFile> {
+    let walk = ignore::WalkBuilder::new(root)
+        .hidden(true)
+        .git_ignore(true)
+        .git_exclude(true)
+        .require_git(false)
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .filter_entry(|e| {
+            e.depth() == 0 || !(e.file_type().is_some_and(|t| t.is_dir()) && ignored_dir(&e.file_name().to_string_lossy()))
+        })
+        .build();
+
+    struct Pending {
+        idx: usize,
+        full: PathBuf,
+        cache_key: String,
+        rel: String,
+        lang: Option<Lang>,
+        len: u64,
+        mtime: Option<SystemTime>,
+    }
+
+    let mut slots: Vec<Option<IndexedFile>> = Vec::new();
+    let mut misses: Vec<Pending> = Vec::new();
+    {
+        let cache = file_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for e in walk.flatten() {
+            if !e.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let rel = rel_of(ws, e.path());
+            let lang = lang_for(&rel).filter(|l| *l != Lang::Json);
+            if lang.is_none() && !is_manifest_path(&rel) {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            let len = meta.len();
+            if len > 300_000 {
+                continue;
+            }
+            let mtime = meta.modified().ok();
+            let cache_key = norm_slashes(e.path()).to_lowercase();
+            let idx = slots.len();
+            if let Some(hit) = cache.get(&cache_key).filter(|c| c.len == len && c.mtime == mtime) {
+                slots.push(Some(IndexedFile {
+                    rel,
+                    nlines: hit.nlines,
+                    syms: hit.syms.clone(),
+                    idents: hit.idents.clone(),
+                    manifest: hit.manifest,
+                }));
+            } else {
+                slots.push(None);
+                misses.push(Pending {
+                    idx,
+                    full: e.path().to_path_buf(),
+                    cache_key,
+                    rel,
+                    lang,
+                    len,
+                    mtime,
+                });
+            }
+            if slots.len() >= 2500 {
+                break;
+            }
+        }
+    }
+
+    if !misses.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(misses.len());
+        let parsed: Mutex<Vec<(usize, String, CachedFile, IndexedFile)>> = Mutex::new(Vec::with_capacity(misses.len()));
+        let chunk = misses.len().div_ceil(workers).max(1);
+        std::thread::scope(|s| {
+            for part in misses.chunks(chunk) {
+                let parsed = &parsed;
+                s.spawn(move || {
+                    let ident = lazy_re!(r"[A-Za-z_][A-Za-z0-9_]{2,}");
+                    let mut local = Vec::with_capacity(part.len());
+                    for p in part {
+                        let Ok(text) = std::fs::read_to_string(&p.full) else { continue };
+                        let (syms, idents, manifest) = match p.lang {
+                            Some(lang) => (
+                                symbols(lang, &text),
+                                ident.find_iter(&text).map(|m| hash_ident(m.as_str())).collect(),
+                                false,
+                            ),
+                            None => (manifest_syms(&p.rel, &text), HashSet::new(), true),
+                        };
+                        let nlines = text.lines().count();
+                        let cf = CachedFile {
+                            len: p.len,
+                            mtime: p.mtime,
+                            nlines,
+                            syms: syms.clone(),
+                            idents: idents.clone(),
+                            manifest,
+                        };
+                        let entry = IndexedFile {
+                            rel: p.rel.clone(),
+                            nlines,
+                            syms,
+                            idents,
+                            manifest,
+                        };
+                        local.push((p.idx, p.cache_key.clone(), cf, entry));
+                    }
+                    if let Ok(mut g) = parsed.lock() {
+                        g.extend(local);
+                    }
+                });
+            }
+        });
+        let parsed = parsed.into_inner().unwrap_or_default();
+        let mut cache = file_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() + parsed.len() > MAX_INDEX_CACHE {
+            cache.clear();
+        }
+        for (idx, key, cf, entry) in parsed {
+            cache.insert(key, cf);
+            slots[idx] = Some(entry);
+        }
+    }
+
+    slots.into_iter().flatten().collect()
+}
+
 pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<String, String> {
     let mut dir_note: Option<String> = None;
     let root = match dir.filter(|d| !d.trim().is_empty()) {
@@ -1048,55 +1293,7 @@ pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<Str
         }
         None => ws.to_path_buf(),
     };
-    struct Entry {
-        rel: String,
-        nlines: usize,
-        syms: Vec<Sym>,
-        /// Hashes of every identifier in the file (not the strings: keeps memory flat on big repos).
-        idents: HashSet<u64>,
-        /// Project/UI manifest (`.csproj`, `.xaml`, `Cargo.toml`, ...): listed below the code files.
-        manifest: bool,
-    }
-    fn hash_ident(s: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        s.hash(&mut h);
-        h.finish()
-    }
-    let mut entries: Vec<Entry> = Vec::new();
-    let ident = lazy_re!(r"[A-Za-z_][A-Za-z0-9_]{2,}");
-    let walk = ignore::WalkBuilder::new(&root)
-        .hidden(true)
-        .git_ignore(true)
-        .git_exclude(true)
-        .require_git(false)
-        .sort_by_file_path(|a, b| a.cmp(b))
-        .filter_entry(|e| {
-            e.depth() == 0 || !(e.file_type().is_some_and(|t| t.is_dir()) && ignored_dir(&e.file_name().to_string_lossy()))
-        })
-        .build();
-    for e in walk.flatten() {
-        if !e.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let rel = rel_of(ws, e.path());
-        let lang = lang_for(&rel).filter(|l| *l != Lang::Json);
-        if lang.is_none() && !is_manifest_path(&rel) {
-            continue;
-        }
-        if e.metadata().map(|m| m.len() > 300_000).unwrap_or(true) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
-        let (syms, idents, manifest) = match lang {
-            Some(lang) => (symbols(lang, &text), ident.find_iter(&text).map(|m| hash_ident(m.as_str())).collect(), false),
-            None => (manifest_syms(&rel, &text), HashSet::new(), true),
-        };
-        entries.push(Entry { rel, nlines: text.lines().count(), syms, idents, manifest });
-        if entries.len() >= 2500 {
-            break;
-        }
-    }
+    let entries = scan_workspace_index(ws, &root);
     if entries.is_empty() {
         return Ok(format!(
             "No supported source files found in {} (rs, ts, tsx, js, py, go, cs, java, c/cpp, rb, php, kt, sh).",
@@ -1202,7 +1399,7 @@ pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<Str
     }
     // A bare `map` is an orientation overview, so keep it short; a query or dir earns more room.
     let narrowed = dir.is_some_and(|d| !d.trim().is_empty());
-    let budget = if !tokens.is_empty() { 7000 } else if narrowed { 8000 } else { 4500 };
+    let budget = (if !tokens.is_empty() { 7000 } else if narrowed { 8000 } else { 4500 }).min(output_budget());
     let mut out = dir_note.unwrap_or_default();
     if tokens.is_empty() {
         // Directory histogram first: cheap orientation that lets the caller pick a `dir`.

@@ -402,7 +402,7 @@ fn is_read_only_command(cmd: &str) -> bool {
         "find" => !lower.contains("-delete") && !lower.contains("-fprint"),
         "git" => matches!(second, "status" | "diff" | "log" | "show" | "branch" | "rev-parse")
             && !lower.contains("--output"),
-        "vx" => matches!(second, "map" | "outline" | "view" | "search" | "check"),
+        "vx" => matches!(second, "map" | "outline" | "view" | "search" | "xref" | "git" | "explore" | "check"),
         _ => false,
     }
 }

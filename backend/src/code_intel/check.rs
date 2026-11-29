@@ -8,9 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::doc::hl;
+use super::doc::{hl, Doc};
+use super::journal;
+use super::symbols::{dirty_files, enclosing_symbol, lang_for, qualified, symbols, Lang};
 use super::util::{
-    ignored_dir, norm_slashes, rel_of, resolve_existing, run_capture_into, shell_command, Capture, RunOut,
+    ignored_dir, is_mcp_mode, norm_slashes, output_budget, rel_of, resolve_existing,
+    run_capture_into, shell_command, Capture, RunOut,
 };
 
 pub(crate) struct Diag {
@@ -232,22 +235,50 @@ pub(crate) fn parse_diags(raw: &str, prefix: &str) -> Vec<Diag> {
     out
 }
 
-fn render_list(ws: &Path, out: &mut String, list: &[&Diag], cap: usize) {
+fn render_list(ws: &Path, out: &mut String, list: &[&Diag], cap: usize, changed: &HashSet<String>) {
+    // Cache parsed files & symbols per file so multiple diagnostics in one file parse only once.
+    let mut file_cache: std::collections::HashMap<&str, Option<(Doc, Vec<super::symbols::Sym>)>> = std::collections::HashMap::new();
     for (i, d) in list.iter().take(cap).enumerate() {
         let loc = if d.file.is_empty() { "(no location)".to_string() } else { format!("{}:{}:{}", d.file, d.line, d.col) };
         let code = if d.code.is_empty() { String::new() } else { format!(" [{}]", d.code) };
-        out.push_str(&format!("{}. {loc}{code} {}\n", i + 1, d.msg));
-        if d.line > 0 && !d.file.is_empty() {
-            if let Ok(text) = std::fs::read_to_string(ws.join(&d.file)) {
-                let lines: Vec<&str> = text.lines().collect();
-                for n in d.line.saturating_sub(1).max(1)..=(d.line + 1).min(lines.len()) {
+        let dirty_tag = if !changed.is_empty() && changed.contains(&d.file) { " [changed]" } else { "" };
+
+        let mut sym_ctx = String::new();
+        let entry = if d.line > 0 && !d.file.is_empty() {
+            file_cache.entry(d.file.as_str()).or_insert_with(|| {
+                let text = std::fs::read_to_string(ws.join(&d.file)).ok()?;
+                let syms = lang_for(&d.file)
+                    .filter(|l| *l != Lang::Json)
+                    .map(|l| symbols(l, &text))
+                    .unwrap_or_default();
+                Some((Doc::parse(&text), syms))
+            })
+        } else {
+            &None
+        };
+        if let Some((doc, syms)) = entry.as_ref() {
+            if let Some(s) = enclosing_symbol(syms, d.line.saturating_sub(1)) {
+                sym_ctx = format!(" (in {} lines {}..{})", qualified(s), s.start + 1, s.end + 1);
+            }
+            out.push_str(&format!("{}. {loc}{code}{dirty_tag}{sym_ctx} {}\n", i + 1, d.msg));
+            let n_lines = doc.lines.len();
+            if n_lines > 0 {
+                let lo = d.line.saturating_sub(2).max(1);
+                let hi = (d.line + 2).min(n_lines);
+                let mut rows0 = Vec::with_capacity(hi.saturating_sub(lo) + 1);
+                for n in lo..=hi {
                     let mark = if n == d.line { ">" } else { " " };
-                    out.push_str(&format!(" {mark} {}\n", hl(n, lines[n - 1])));
+                    out.push_str(&format!(" {mark} {}\n", hl(n, &doc.lines[n - 1])));
                     if n == d.line && !d.label.is_empty() {
                         out.push_str(&format!("     ^ {}\n", d.label));
                     }
+                    rows0.push(n - 1);
                 }
-            } else if !d.label.is_empty() {
+                let _ = journal::note_shown(&ws.join(&d.file), doc, &rows0);
+            }
+        } else {
+            out.push_str(&format!("{}. {loc}{code}{dirty_tag} {}\n", i + 1, d.msg));
+            if !d.label.is_empty() {
                 out.push_str(&format!("     ^ {}\n", d.label));
             }
         }
@@ -261,19 +292,56 @@ fn render_list(ws: &Path, out: &mut String, list: &[&Diag], cap: usize) {
 }
 
 pub(crate) fn render_diags(ws: &Path, diags: &[Diag], label: &str, secs: f64, show_warnings: bool) -> String {
-    let errors: Vec<&Diag> = diags.iter().filter(|d| d.error).collect();
-    let warns: Vec<&Diag> = diags.iter().filter(|d| !d.error).collect();
+    render_diags_focused(ws, diags, label, secs, show_warnings, false)
+}
+
+fn render_diags_focused(
+    ws: &Path,
+    diags: &[Diag],
+    label: &str,
+    secs: f64,
+    show_warnings: bool,
+    focus_changed: bool,
+) -> String {
+    let mut changed: HashSet<String> = journal::touched_files(ws);
+    if focus_changed || !changed.is_empty() {
+        changed.extend(dirty_files(ws));
+    }
+    let mut errors: Vec<&Diag> = diags.iter().filter(|d| d.error).collect();
+    let mut warns: Vec<&Diag> = diags.iter().filter(|d| !d.error).collect();
+    // Prioritize diagnostics in recently edited / git-dirty files ahead of pre-existing errors.
+    if !changed.is_empty() {
+        errors.sort_by_key(|d| !changed.contains(&d.file));
+        warns.sort_by_key(|d| !changed.contains(&d.file));
+    }
     let files: HashSet<&str> = errors.iter().map(|d| d.file.as_str()).collect();
+    let changed_errs = errors.iter().filter(|d| changed.contains(&d.file)).count();
+    let focus_note = if focus_changed && changed_errs > 0 && changed_errs < errors.len() {
+        format!(", {changed_errs} in changed files listed first")
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "✖ {} error(s){} in {} file(s) ({label}, {secs:.1}s):\n",
+        "✖ {} error(s){} in {} file(s){focus_note} ({label}, {secs:.1}s):\n",
         errors.len(),
         if warns.is_empty() { String::new() } else { format!(", {} warning(s)", warns.len()) },
         files.len()
     );
-    render_list(ws, &mut out, &errors, 15);
+    let shown_errors: Vec<&Diag> = if focus_changed && changed_errs > 0 {
+        errors.iter().copied().filter(|d| changed.contains(&d.file)).collect()
+    } else {
+        errors.clone()
+    };
+    render_list(ws, &mut out, &shown_errors, 15, &changed);
+    if focus_changed && changed_errs > 0 && changed_errs < errors.len() {
+        out.push_str(&format!(
+            "…[{} pre-existing error(s) in untouched files omitted; omit `focus` to list all]\n",
+            errors.len() - changed_errs
+        ));
+    }
     if show_warnings && !warns.is_empty() {
         out.push_str("warnings:\n");
-        render_list(ws, &mut out, &warns, 15);
+        render_list(ws, &mut out, &warns, 15, &changed);
     }
     out
 }
@@ -484,8 +552,14 @@ pub struct CheckOpts {
     pub cwd: Option<PathBuf>,
     /// Seconds to wait before parking a still-running check as a background job (MCP). `None` blocks.
     pub wait: Option<u64>,
-    /// Id of a parked job to resume waiting on.
+    /// Id of a parked job to resume waiting on (or cancel).
     pub job: Option<String>,
+    /// Background job management: `"list"` or `"cancel"`.
+    pub action: Option<String>,
+    /// `"changed"` prioritizes/focuses diagnostics in files modified in this session or git-dirty.
+    pub focus: Option<String>,
+    /// File path or symbol name: auto-select and run only tests covering it.
+    pub test_for: Option<String>,
 }
 
 /// Manifest(s) that mark the project root a command's program works from.
@@ -653,6 +727,7 @@ fn render_job(
     let errors = diags.iter().filter(|d| d.error).count();
     let warns = diags.len() - errors;
     let tests = test_summary(&raw).map(|t| format!(", tests: {t}")).unwrap_or_default();
+    let focus_changed = opts.focus.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("changed"));
     if out.code == 0 && errors == 0 {
         let quiet = if custom_cmd && diags.is_empty() && tests.is_empty() { quiet_note(&raw) } else { String::new() };
         report.push_str(&format!(
@@ -661,15 +736,22 @@ fn render_job(
             if warns > 0 { format!(", {warns} warning(s){}", if opts.warnings { ":" } else { " (list: --warnings)" }) } else { String::new() }
         ));
         if opts.warnings && warns > 0 {
-            let w: Vec<&Diag> = diags.iter().filter(|d| !d.error).collect();
-            render_list(ws, report, &w, 15);
+            let mut changed = journal::touched_files(ws);
+            if focus_changed || !changed.is_empty() {
+                changed.extend(dirty_files(ws));
+            }
+            let mut w: Vec<&Diag> = diags.iter().filter(|d| !d.error).collect();
+            if !changed.is_empty() {
+                w.sort_by_key(|d| !changed.contains(&d.file));
+            }
+            render_list(ws, report, &w, 15, &changed);
         }
         // The caller asked to see the program's own output (`--nocapture`, benches, ...): keep it.
         if wants_output(cmd_line) {
             report.push_str(&passing_output(&out.stdout));
         }
     } else if errors > 0 {
-        report.push_str(&render_diags(ws, &diags, label, out.secs, opts.warnings));
+        report.push_str(&render_diags_focused(ws, &diags, label, out.secs, opts.warnings, focus_changed));
     } else {
         let tail = compress_plain(&raw);
         let tail = if tail.trim().is_empty() { "(no output)".to_string() } else { tail };
@@ -727,11 +809,167 @@ fn drive(
             }
         }
     }
-    let max = if opts.raw { 24_000 } else { 12_000 };
+    let max = if is_mcp_mode() {
+        output_budget()
+    } else if opts.raw {
+        24_000
+    } else {
+        output_budget()
+    };
     Ok(report.chars().take(max).collect())
 }
 
+/// Synthesize a targeted test command `(dir_prefix, cmd_line)` for `test_for` (a file or symbol).
+fn select_test_command(ws: &Path, target: &str, cwd: Option<&Path>) -> Result<(String, String), String> {
+    let (test_files, test_names) = super::xref::find_tests_for(ws, target, cwd);
+
+    // Determine project root (check ws root and top-level subdirs).
+    let find_manifest = |name: &str| -> Option<String> {
+        if ws.join(name).is_file() {
+            return Some(String::new());
+        }
+        for e in std::fs::read_dir(ws).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                let n = e.file_name().to_string_lossy().to_string();
+                if !n.starts_with('.') && !ignored_dir(&n) && e.path().join(name).is_file() {
+                    return Some(format!("{n}/"));
+                }
+            }
+        }
+        None
+    };
+
+    let target_ext = resolve_existing(ws, cwd, target, true, false)
+        .ok()
+        .and_then(|(p, _)| p.extension().map(|e| e.to_string_lossy().to_lowercase()));
+    let first_ext = test_files
+        .first()
+        .and_then(|f| Path::new(f).extension().map(|e| e.to_string_lossy().to_lowercase()))
+        .or(target_ext);
+
+    let filter = test_names
+        .first()
+        .cloned()
+        .unwrap_or_else(|| {
+            let base = target.rsplit(['/', '\\', ':']).next().unwrap_or(target);
+            base.split('.').next().unwrap_or(base).to_string()
+        });
+
+    // Rust project
+    if matches!(first_ext.as_deref(), Some("rs") | None) {
+        if let Some(pfx) = find_manifest("Cargo.toml") {
+            let safe_filter: String = filter.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == ':').collect();
+            let cmd = if safe_filter.is_empty() {
+                "cargo test".to_string()
+            } else {
+                format!("cargo test {safe_filter}")
+            };
+            return Ok((pfx, cmd));
+        }
+    }
+    // JS / TS project
+    if matches!(first_ext.as_deref(), Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") | None) {
+        if let Some(pfx) = find_manifest("package.json") {
+            let pkg_txt = std::fs::read_to_string(ws.join(&pfx).join("package.json")).unwrap_or_default();
+            let runner = if pkg_txt.contains("vitest") {
+                "npx --no-install vitest run"
+            } else if pkg_txt.contains("jest") {
+                "npx --no-install jest"
+            } else {
+                "npm test --"
+            };
+            let rel_files: Vec<String> = test_files
+                .iter()
+                .filter(|f| f.ends_with(".ts") || f.ends_with(".tsx") || f.ends_with(".js") || f.ends_with(".jsx"))
+                .take(4)
+                .map(|f| f.strip_prefix(&pfx).unwrap_or(f).to_string())
+                .collect();
+            let cmd = if !rel_files.is_empty() {
+                format!("{runner} {}", rel_files.join(" "))
+            } else {
+                format!("{runner} {filter}")
+            };
+            return Ok((pfx, cmd));
+        }
+    }
+    // Go project
+    if matches!(first_ext.as_deref(), Some("go") | None) {
+        if let Some(pfx) = find_manifest("go.mod") {
+            let pkg = test_files
+                .first()
+                .and_then(|f| Path::new(f.strip_prefix(&pfx).unwrap_or(f)).parent())
+                .map(|d| format!("./{}", d.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_else(|| "./...".into());
+            let cmd = if !filter.is_empty() {
+                format!("go test {pkg} -run {filter}")
+            } else {
+                format!("go test {pkg}")
+            };
+            return Ok((pfx, cmd));
+        }
+    }
+    // Python project
+    if matches!(first_ext.as_deref(), Some("py") | None) {
+        if let Some(pfx) = find_manifest("pyproject.toml").or_else(|| find_manifest("pytest.ini")) {
+            let py_files: Vec<&str> = test_files.iter().filter(|f| f.ends_with(".py")).take(4).map(String::as_str).collect();
+            let cmd = if !py_files.is_empty() {
+                format!("pytest {}", py_files.join(" "))
+            } else {
+                format!("pytest -k {filter}")
+            };
+            return Ok((pfx, cmd));
+        }
+    }
+    Err(format!("could not auto-detect a test runner for `{target}` (pass an explicit `cmd`)"))
+}
+
 pub fn check(ws: &Path, cmd: Option<&str>, timeout_secs: u64, opts: CheckOpts) -> Result<String, String> {
+    if let Some(act) = opts.action.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        match act.to_ascii_lowercase().as_str() {
+            "list" => {
+                let all = SUSPENDED.lock().unwrap_or_else(|e| e.into_inner());
+                if all.is_empty() {
+                    return Ok("No active background check jobs.".into());
+                }
+                let mut out = format!("Active background check jobs ({}):\n", all.len());
+                for (id, s) in all.iter() {
+                    let latest = s
+                        .run
+                        .cap
+                        .last_line()
+                        .map(|l| format!("; latest: {}", clip(&l, 80)))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "  {id}: {} (running {:.0}s{latest})\n",
+                        s.run.job.2,
+                        s.run.started.elapsed().as_secs_f64()
+                    ));
+                }
+                return Ok(out);
+            }
+            "cancel" => {
+                let target = opts.job.as_deref().map(str::trim).unwrap_or("");
+                let mut all = SUSPENDED.lock().unwrap_or_else(|e| e.into_inner());
+                if target.eq_ignore_ascii_case("all") {
+                    let n = all.len();
+                    for (_, s) in all.drain(..) {
+                        s.run.cap.cancel.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(format!("Cancelled {n} background check job(s)."));
+                }
+                if target.is_empty() {
+                    return Err("`check` cancel requires `job` (a job id like `chk-1`, or `all`)".into());
+                }
+                let Some(pos) = all.iter().position(|(k, _)| k == target) else {
+                    return Err(format!("unknown check job `{target}`"));
+                };
+                let (id, s) = all.remove(pos);
+                s.run.cap.cancel.store(true, Ordering::Relaxed);
+                return Ok(format!("Cancelled check job `{id}` ({}).", s.run.job.2));
+            }
+            other => return Err(format!("unknown check action `{other}` (list|cancel)")),
+        }
+    }
     if let Some(id) = opts.job.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
         let taken = {
             let mut all = SUSPENDED.lock().unwrap_or_else(|e| e.into_inner());
@@ -743,6 +981,13 @@ pub fn check(ws: &Path, cmd: Option<&str>, timeout_secs: u64, opts: CheckOpts) -
         let opts = CheckOpts { wait: opts.wait.or(Some(POLL_WAIT_SECS)), ..opts };
         // Earlier jobs' results were already part of the first reply; keep only what follows.
         return drive(ws, s.queue, String::new(), s.custom_cmd, s.timeout_secs, &opts, Some(s.run));
+    }
+    if let Some(target) = opts.test_for.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let (prefix, auto_cmd) = select_test_command(ws, target, opts.cwd.as_deref())?;
+        let note = format!("(auto-selected test command for `{target}`: `{auto_cmd}`)\n");
+        let label = short_label(&auto_cmd);
+        let jobs = VecDeque::from(vec![(prefix, auto_cmd, label)]);
+        return drive(ws, jobs, note, true, timeout_secs, &opts, None);
     }
     let cmd = cmd.map(str::trim).filter(|c| !c.is_empty());
     // Folder: explicit `dir` > caller's cwd (custom command) > inferred from the command's manifest.

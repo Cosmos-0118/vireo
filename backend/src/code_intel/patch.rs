@@ -18,14 +18,16 @@
 //!   *** Delete File: src/old.rs
 //!   *** End Patch
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use super::doc::{fill_plain, parse_anchor_in_doc, read_doc, splice, syntax_note, Doc};
-use super::journal::{self, locate_at, Splice};
-use super::patch_parse::{parse_patch, AnchorKind, Edge, FileOp, Hunk};
+use super::doc::{parse_anchor_in_doc, read_doc, splice, syntax_note, Doc};
+use super::journal::{self, locate_any, Splice, UndoEntry};
+use super::patch_parse::{parse_fix_hunks, parse_patch, AnchorKind, Edge, FileOp, Hunk};
 use super::symbols::{find_symbol, import_end_row, keep_leading_docs, lang_for, symbols, syntax_errors};
-use super::util::{rel_of, resolve_existing, resolve_new_file};
+use super::util::{invalidate_entries_cache, rel_of, resolve_existing, resolve_new_file};
 
 /// Fold typographic punctuation to ASCII (what models often type instead of the file's text).
 fn fold_punct(s: &str) -> String {
@@ -255,6 +257,46 @@ struct PlannedFile {
     splices: Option<Vec<Splice>>,
 }
 
+struct StagedPatch {
+    cwd: Option<PathBuf>,
+    ops: Vec<FileOp>,
+}
+
+const MAX_STAGED_PATCHES: usize = 16;
+static NEXT_PATCH_ID: AtomicUsize = AtomicUsize::new(1);
+
+fn staged_patches() -> &'static Mutex<Vec<(String, StagedPatch)>> {
+    static S: OnceLock<Mutex<Vec<(String, StagedPatch)>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Store `ops` under a new `patch_id` (e.g. `"p1"`) so the caller can commit, fix, or drop hunks
+/// in a follow-up `apply` call without re-sending valid hunks.
+pub(crate) fn stage_ops(cwd: Option<&Path>, ops: Vec<FileOp>) -> String {
+    let id = format!("p{}", NEXT_PATCH_ID.fetch_add(1, Ordering::Relaxed));
+    if let Ok(mut list) = staged_patches().lock() {
+        if list.len() >= MAX_STAGED_PATCHES {
+            list.remove(0);
+        }
+        list.push((id.clone(), StagedPatch { cwd: cwd.map(Path::to_path_buf), ops }));
+    }
+    id
+}
+
+fn update_staged(id: &str, ops: Vec<FileOp>) {
+    if let Ok(mut list) = staged_patches().lock() {
+        if let Some((_, sp)) = list.iter_mut().find(|(k, _)| k == id) {
+            sp.ops = ops;
+        }
+    }
+}
+
+fn remove_staged(id: &str) {
+    if let Ok(mut list) = staged_patches().lock() {
+        list.retain(|(k, _)| k != id);
+    }
+}
+
 /// Which file an `Update`/`Delete` names: exact path first, else a unique workspace match (noted).
 fn existing_path(ws: &Path, cwd: Option<&Path>, p: &str) -> Result<(PathBuf, Option<String>), String> {
     if p.trim().is_empty() {
@@ -263,36 +305,64 @@ fn existing_path(ws: &Path, cwd: Option<&Path>, p: &str) -> Result<(PathBuf, Opt
     resolve_existing(ws, cwd, p.trim(), true, false)
 }
 
+struct UpdateOutcome {
+    plan: Option<PlannedFile>,
+    valid_hunks: usize,
+    failed_ids: HashSet<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn plan_update(
     ws: &Path,
     cwd: Option<&Path>,
     path: &str,
     move_to: Option<&str>,
     hunks: &[Hunk],
+    global_base: usize,
+    multi_file: bool,
     errors: &mut Vec<String>,
-) -> Option<PlannedFile> {
+) -> UpdateOutcome {
+    let mut failed_ids: HashSet<usize> = HashSet::new();
+    let mark_all_failed = |failed_ids: &mut HashSet<usize>| {
+        for hi in 0..hunks.len() {
+            failed_ids.insert(global_base + hi + 1);
+        }
+    };
     let (full, resolved) = match existing_path(ws, cwd, path) {
         Ok(f) => f,
         Err(e) => {
             errors.push(format!("{path}: {e}"));
-            return None;
+            mark_all_failed(&mut failed_ids);
+            return UpdateOutcome { plan: None, valid_hunks: 0, failed_ids };
         }
     };
     let (full, rel, doc) = match read_doc(ws, &full.to_string_lossy()) {
         Ok(x) => x,
         Err(e) => {
             errors.push(format!("{path}: {e}"));
-            return None;
+            mark_all_failed(&mut failed_ids);
+            return UpdateOutcome { plan: None, valid_hunks: 0, failed_ids };
         }
     };
     let lang = lang_for(&rel);
     let mut edits: Vec<(usize, usize, Vec<String>, usize)> = Vec::new();
     let mut notes: Vec<String> = resolved.into_iter().collect();
     let mut cursor = 0usize;
-    let mut failed = false;
+    let mut valid_hunks = 0usize;
     for (hi, h) in hunks.iter().enumerate() {
-        let tag = |header: &str| format!("{rel} hunk {} (`{header}`)", hi + 1);
+        let gid = global_base + hi + 1;
+        let tag = |header: &str| {
+            if multi_file {
+                format!("{rel} hunk #{gid} (`{header}`)")
+            } else {
+                format!("{rel} hunk {} (`{header}`)", hi + 1)
+            }
+        };
         match h {
+            Hunk::Invalid { header, reason } => {
+                errors.push(format!("{}: {reason}", tag(header)));
+                failed_ids.insert(gid);
+            }
             Hunk::BadAnchor { raw, header } => {
                 // Strip optional leading keyword and diagnose each anchor piece against `doc`.
                 let rest = raw
@@ -317,12 +387,12 @@ fn plan_update(
                 } else {
                     errors.push(format!("{}: {}", tag(header), piece_errs.join("\n")));
                 }
-                failed = true;
+                failed_ids.insert(gid);
             }
             Hunk::Edge { at, new, header } => {
                 if new.iter().all(|l| l.trim().is_empty()) {
                     errors.push(format!("{}: nothing to insert (no `+` lines)", tag(header)));
-                    failed = true;
+                    failed_ids.insert(gid);
                     continue;
                 }
                 let mut lines = new.clone();
@@ -336,6 +406,7 @@ fn plan_update(
                         lines.retain(|l| l.trim().is_empty() || !have.contains(l.trim()));
                         if lines.iter().all(|l| l.trim().is_empty()) {
                             notes.push(format!("{}: already present, nothing inserted", tag(header)));
+                            valid_hunks += 1;
                             continue;
                         }
                         if lines.len() < before {
@@ -348,52 +419,55 @@ fn plan_update(
                     }
                 };
                 edits.push((row, 0, lines, hi));
+                valid_hunks += 1;
             }
             Hunk::Anchored { kind, start, end, new, header } => {
-                // Plain line numbers (`@@ 12..15`) take the hash of the live line.
-                let (start, end) = match (fill_plain(&doc, &rel, start, None), fill_plain(&doc, &rel, end, None)) {
-                    (Ok(s), Ok(e)) => (s, e),
-                    (Err(e), _) | (_, Err(e)) => {
-                        errors.push(format!("{}: {e}", tag(header)));
-                        failed = true;
-                        continue;
-                    }
-                };
-                let (start, end) = (&start, &end);
-                let (r0, r1) = match locate_at(&full, &doc, &rel, start, end, None) {
+                let s_raw = (start.0, start.1.clone(), start.2, None);
+                let e_raw = (end.0, end.1.clone(), end.2, None);
+                let (r0, r1) = match locate_any(&full, &doc, &rel, &s_raw, &e_raw) {
                     Ok(r) => r,
                     Err(e) => {
                         errors.push(format!("{}: {e}", tag(header)));
-                        failed = true;
+                        failed_ids.insert(gid);
                         continue;
                     }
                 };
                 match kind {
                     AnchorKind::Replace if new.is_empty() => {
                         errors.push(format!(
-                            "{}: no `+` lines. To remove lines say so: `@@ delete {}#{}..{}#{}`",
+                            "{}: no `+` lines. To remove lines say so: `@@ delete {}..{}`",
                             tag(header),
-                            start.0,
-                            start.1,
-                            end.0,
-                            end.1
+                            r0 + 1,
+                            r1 + 1
                         ));
-                        failed = true;
+                        failed_ids.insert(gid);
                     }
-                    AnchorKind::Replace => edits.push((r0, r1 - r0 + 1, new.clone(), hi)),
-                    AnchorKind::Delete => edits.push((r0, r1 - r0 + 1, Vec::new(), hi)),
+                    AnchorKind::Replace => {
+                        edits.push((r0, r1 - r0 + 1, new.clone(), hi));
+                        valid_hunks += 1;
+                    }
+                    AnchorKind::Delete => {
+                        edits.push((r0, r1 - r0 + 1, Vec::new(), hi));
+                        valid_hunks += 1;
+                    }
                     AnchorKind::After | AnchorKind::Before if new.is_empty() => {
                         errors.push(format!("{}: nothing to insert (no `+` lines)", tag(header)));
-                        failed = true;
+                        failed_ids.insert(gid);
                     }
-                    AnchorKind::After => edits.push((r1 + 1, 0, new.clone(), hi)),
-                    AnchorKind::Before => edits.push((r0, 0, new.clone(), hi)),
+                    AnchorKind::After => {
+                        edits.push((r1 + 1, 0, new.clone(), hi));
+                        valid_hunks += 1;
+                    }
+                    AnchorKind::Before => {
+                        edits.push((r0, 0, new.clone(), hi));
+                        valid_hunks += 1;
+                    }
                 }
             }
             Hunk::Symbol { kind, name, new, header } => {
                 let Some(l) = lang.filter(|l| *l != super::symbols::Lang::Json) else {
                     errors.push(format!("{}: no symbol support for {rel}", tag(header)));
-                    failed = true;
+                    failed_ids.insert(gid);
                     continue;
                 };
                 let syms = symbols(l, &doc.to_text());
@@ -401,29 +475,39 @@ fn plan_update(
                     Ok(s) => (s.start, s.end),
                     Err(e) => {
                         errors.push(format!("{}: {e}", tag(header)));
-                        failed = true;
+                        failed_ids.insert(gid);
                         continue;
                     }
                 };
                 match kind {
                     AnchorKind::Replace if new.is_empty() => {
                         errors.push(format!("{}: no `+` lines. To remove the symbol say so: `@@ delete symbol {name}`", tag(header)));
-                        failed = true;
+                        failed_ids.insert(gid);
                     }
                     AnchorKind::Replace => {
                         let k = keep_leading_docs(&doc.lines, r0, r1, new);
                         if k > 0 {
                             notes.push(format!("{}: kept {k} leading doc/attribute line(s) your new text did not restate", tag(header)));
                         }
-                        edits.push((r0 + k, r1 - r0 + 1 - k, new.clone(), hi))
+                        edits.push((r0 + k, r1 - r0 + 1 - k, new.clone(), hi));
+                        valid_hunks += 1;
                     }
-                    AnchorKind::Delete => edits.push((r0, r1 - r0 + 1, Vec::new(), hi)),
+                    AnchorKind::Delete => {
+                        edits.push((r0, r1 - r0 + 1, Vec::new(), hi));
+                        valid_hunks += 1;
+                    }
                     AnchorKind::After | AnchorKind::Before if new.is_empty() => {
                         errors.push(format!("{}: nothing to insert (no `+` lines)", tag(header)));
-                        failed = true;
+                        failed_ids.insert(gid);
                     }
-                    AnchorKind::After => edits.push((r1 + 1, 0, new.clone(), hi)),
-                    AnchorKind::Before => edits.push((r0, 0, new.clone(), hi)),
+                    AnchorKind::After => {
+                        edits.push((r1 + 1, 0, new.clone(), hi));
+                        valid_hunks += 1;
+                    }
+                    AnchorKind::Before => {
+                        edits.push((r0, 0, new.clone(), hi));
+                        valid_hunks += 1;
+                    }
                 }
             }
             Hunk::Context { ctx, body, eof, header } => {
@@ -446,13 +530,13 @@ fn plan_update(
                                     tag(header),
                                     closest_hint(&doc, &pat)
                                 ));
-                                failed = true;
+                                failed_ids.insert(gid);
                                 continue;
                             }
                         }
                         Err(e) => {
                             errors.push(format!("{}: {e}", tag(header)));
-                            failed = true;
+                            failed_ids.insert(gid);
                             continue;
                         }
                     }
@@ -465,6 +549,7 @@ fn plan_update(
                         body.iter().filter(|(k, _)| *k == b'+').map(|(_, l)| l.clone()).collect(),
                         hi,
                     ));
+                    valid_hunks += 1;
                     continue;
                 }
                 let mut pat_len = old.len();
@@ -531,6 +616,7 @@ fn plan_update(
                         }
                         edits.push((idx, pat_len, new_lines, hi));
                         cursor = idx + pat_len;
+                        valid_hunks += 1;
                     }
                     Ok(None) => {
                         let shown: Vec<String> = old.iter().take(4).map(|l| format!("\n    -{l}")).collect();
@@ -541,18 +627,18 @@ fn plan_update(
                             shown.concat(),
                             closest_hint(&doc, &old)
                         ));
-                        failed = true;
+                        failed_ids.insert(gid);
                     }
                     Err(e) => {
                         errors.push(format!("{}: {e}", tag(header)));
-                        failed = true;
+                        failed_ids.insert(gid);
                     }
                 }
             }
         }
     }
-    if failed {
-        return None;
+    if !failed_ids.is_empty() {
+        return UpdateOutcome { plan: None, valid_hunks, failed_ids };
     }
     edits.sort_by_key(|e| (e.0, e.3));
     for w in edits.windows(2) {
@@ -562,7 +648,9 @@ fn plan_update(
                 w[0].3 + 1,
                 w[1].3 + 1
             ));
-            return None;
+            failed_ids.insert(global_base + w[0].3 + 1);
+            failed_ids.insert(global_base + w[1].3 + 1);
+            return UpdateOutcome { plan: None, valid_hunks: valid_hunks.saturating_sub(2), failed_ids };
         }
     }
     let mut new_doc = Doc { lines: doc.lines.clone(), ends: doc.ends.clone(), eol: doc.eol, bom: doc.bom };
@@ -588,7 +676,8 @@ fn plan_update(
         match resolve_new_file(ws, cwd, m).map(|(t, _)| t) {
             Ok(t) if t.exists() => {
                 errors.push(format!("{rel}: cannot move to {m}: it already exists"));
-                return None;
+                mark_all_failed(&mut failed_ids);
+                return UpdateOutcome { plan: None, valid_hunks: 0, failed_ids };
             }
             Ok(t) => {
                 target_rel = rel_of(ws, &t);
@@ -597,7 +686,8 @@ fn plan_update(
             }
             Err(e) => {
                 errors.push(format!("{rel}: cannot move to {m}: {e}"));
-                return None;
+                mark_all_failed(&mut failed_ids);
+                return UpdateOutcome { plan: None, valid_hunks: 0, failed_ids };
             }
         }
     }
@@ -624,16 +714,20 @@ fn plan_update(
     } else {
         format!("M {rel}{moved}  {} hunk(s) +{plus} -{minus}{now}", edits.len())
     };
-    Some(PlannedFile {
-        original: std::fs::read(&full).ok(),
-        full: target_full,
-        rel: target_rel,
-        new_text: Some(text),
-        remove_after,
-        summary,
-        notes,
-        splices: Some(edits.iter().map(|(s, r, n, _)| (*s, *r, n.len())).collect()),
-    })
+    UpdateOutcome {
+        plan: Some(PlannedFile {
+            original: std::fs::read(&full).ok(),
+            full: target_full,
+            rel: target_rel,
+            new_text: Some(text),
+            remove_after,
+            summary,
+            notes,
+            splices: Some(edits.iter().map(|(s, r, n, _)| (*s, *r, n.len())).collect()),
+        }),
+        valid_hunks,
+        failed_ids,
+    }
 }
 
 /// Apply a V4A patch (with hashline-anchored hunks) atomically.
@@ -643,10 +737,216 @@ pub fn apply_patch(
     cwd: Option<&Path>,
     dry_run: bool,
 ) -> Result<String, String> {
+    apply_patch_opts(ws, patch, cwd, dry_run, false)
+}
+
+/// Apply a V4A patch, optionally applying valid hunks immediately (`partial: true`) while staging
+/// any failed hunks under a `patch_id`.
+pub fn apply_patch_opts(
+    ws: &Path,
+    patch: &str,
+    cwd: Option<&Path>,
+    dry_run: bool,
+    partial: bool,
+) -> Result<String, String> {
     let ops = parse_patch(patch)?;
+    apply_ops_inner(ws, ops, cwd, dry_run, partial, None)
+}
+
+/// Apply, fix, or drop hunks on a previously staged `patch_id`.
+pub fn apply_staged(
+    ws: &Path,
+    patch_id: &str,
+    fixes: &BTreeMap<usize, String>,
+    drops: &[usize],
+    cwd: Option<&Path>,
+    dry_run: bool,
+    partial: bool,
+) -> Result<String, String> {
+    let Some((saved_cwd, mut ops)) = staged_patches()
+        .lock()
+        .ok()
+        .and_then(|list| list.iter().find(|(k, _)| k == patch_id).map(|(_, sp)| (sp.cwd.clone(), sp.ops.clone())))
+    else {
+        return Err(format!("unknown patch_id `{patch_id}` (already applied, evicted, or server restarted)"));
+    };
+
+    let drop_set: HashSet<usize> = drops.iter().copied().collect();
+    let mut gid = 0usize;
+    let mut patched_ids: HashSet<usize> = HashSet::new();
+    let mut next_ops: Vec<FileOp> = Vec::with_capacity(ops.len());
+    for op in ops.drain(..) {
+        match op {
+            FileOp::Update { path, move_to, hunks } => {
+                let mut new_hunks = Vec::with_capacity(hunks.len());
+                for h in hunks {
+                    gid += 1;
+                    if drop_set.contains(&gid) {
+                        patched_ids.insert(gid);
+                        continue;
+                    }
+                    if let Some(fix_text) = fixes.get(&gid) {
+                        patched_ids.insert(gid);
+                        let parsed = parse_fix_hunks(fix_text).map_err(|e| format!("fix[{gid}]: {e}"))?;
+                        new_hunks.extend(parsed);
+                    } else {
+                        new_hunks.push(h);
+                    }
+                }
+                if !new_hunks.is_empty() || move_to.is_some() {
+                    next_ops.push(FileOp::Update { path, move_to, hunks: new_hunks });
+                }
+            }
+            other => next_ops.push(other),
+        }
+    }
+    for &k in fixes.keys() {
+        if !patched_ids.contains(&k) {
+            return Err(format!("fix key `{k}` is out of range for patch_id `{patch_id}` (has {gid} hunk(s))"));
+        }
+    }
+    if next_ops.is_empty() {
+        remove_staged(patch_id);
+        return Ok(format!("All hunks dropped from patch_id `{patch_id}`; nothing written."));
+    }
+    let effective_cwd = cwd.or(saved_cwd.as_deref());
+    let res = apply_ops_inner(ws, next_ops.clone(), effective_cwd, dry_run, partial, Some(patch_id));
+    match &res {
+        Ok(_) if !dry_run => remove_staged(patch_id),
+        Err(_) => update_staged(patch_id, next_ops),
+        _ => {}
+    }
+    res
+}
+
+/// Apply pre-built `FileOp`s directly (used by `edit_batch` without V4A string round-tripping).
+pub(crate) fn apply_ops(
+    ws: &Path,
+    ops: Vec<FileOp>,
+    cwd: Option<&Path>,
+    dry_run: bool,
+    partial: bool,
+) -> Result<String, String> {
+    apply_ops_inner(ws, ops, cwd, dry_run, partial, None)
+}
+
+fn commit_plans(ws: &Path, plans: &[PlannedFile]) -> Result<(), String> {
+    let mut done: Vec<&PlannedFile> = Vec::new();
+    let mut structure_changed = false;
+    for p in plans {
+        let res = match &p.new_text {
+            Some(t) => {
+                if p.original.is_none() || p.remove_after.is_some() {
+                    structure_changed = true;
+                }
+                if let Some(parent) = p.full.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&p.full, t.as_bytes()).and_then(|_| match &p.remove_after {
+                    Some(old) => std::fs::remove_file(old),
+                    None => Ok(()),
+                })
+            }
+            None => {
+                structure_changed = true;
+                std::fs::remove_file(&p.full)
+            }
+        };
+        if let Err(e) = res {
+            // Restore the failing file if a move partially wrote the destination.
+            if let Some(ref old_path) = p.remove_after {
+                let _ = std::fs::remove_file(&p.full);
+                if let Some(ref orig) = p.original {
+                    let _ = std::fs::write(old_path, orig);
+                }
+            }
+            for prev in done.iter().rev() {
+                if let Some(ref old_path) = prev.remove_after {
+                    let _ = std::fs::remove_file(&prev.full);
+                    if let Some(ref orig) = prev.original {
+                        let _ = std::fs::write(old_path, orig);
+                    }
+                } else if let Some(ref orig) = prev.original {
+                    let _ = std::fs::write(&prev.full, orig);
+                } else {
+                    let _ = std::fs::remove_file(&prev.full);
+                }
+            }
+            return Err(format!("failed writing {} ({e}); rolled back all changes", p.rel));
+        }
+        done.push(p);
+    }
+    if structure_changed {
+        invalidate_entries_cache();
+    }
+    // Remember how rows moved, so anchors printed before this patch still resolve exactly.
+    let mut undo_files: Vec<UndoEntry> = Vec::new();
+    for p in plans {
+        match (&p.new_text, &p.original, &p.remove_after) {
+            (Some(new), Some(orig), None) => {
+                journal::record(&p.full, &String::from_utf8_lossy(orig), new, p.splices.clone());
+                undo_files.push(UndoEntry {
+                    full: p.full.clone(),
+                    rel: p.rel.clone(),
+                    before: Some(orig.clone()),
+                    after: Some(new.as_bytes().to_vec()),
+                });
+            }
+            (Some(new), orig, Some(old)) => {
+                journal::forget(old);
+                undo_files.push(UndoEntry {
+                    full: old.clone(),
+                    rel: rel_of(ws, old),
+                    before: orig.clone(),
+                    after: None,
+                });
+                undo_files.push(UndoEntry {
+                    full: p.full.clone(),
+                    rel: p.rel.clone(),
+                    before: None,
+                    after: Some(new.as_bytes().to_vec()),
+                });
+            }
+            (Some(new), None, None) => {
+                undo_files.push(UndoEntry {
+                    full: p.full.clone(),
+                    rel: p.rel.clone(),
+                    before: None,
+                    after: Some(new.as_bytes().to_vec()),
+                });
+            }
+            (None, orig, _) => {
+                journal::forget(&p.full);
+                undo_files.push(UndoEntry {
+                    full: p.full.clone(),
+                    rel: p.rel.clone(),
+                    before: orig.clone(),
+                    after: None,
+                });
+            }
+        }
+    }
+    journal::record_undo(ws, format!("apply ({} file(s))", plans.len()), undo_files);
+    Ok(())
+}
+
+fn apply_ops_inner(
+    ws: &Path,
+    ops: Vec<FileOp>,
+    cwd: Option<&Path>,
+    dry_run: bool,
+    partial: bool,
+    existing_patch_id: Option<&str>,
+) -> Result<String, String> {
     let mut errors: Vec<String> = Vec::new();
     let mut plans: Vec<PlannedFile> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut global_hunks = 0usize;
+    let mut valid_hunks_total = 0usize;
+    let mut all_failed_ids: HashSet<usize> = HashSet::new();
+    let mut valid_non_update_ops: Vec<bool> = Vec::with_capacity(ops.len());
+    let multi_file = ops.len() > 1;
+
     for op in &ops {
         let key = match op {
             FileOp::Add { path, .. } | FileOp::Delete { path } | FileOp::Update { path, .. } => {
@@ -660,13 +960,21 @@ pub fn apply_patch(
                     FileOp::Add { path, .. } | FileOp::Delete { path } | FileOp::Update { path, .. } => path,
                 }
             ));
+            if let FileOp::Update { hunks, .. } = op {
+                for hi in 0..hunks.len() {
+                    all_failed_ids.insert(global_hunks + hi + 1);
+                }
+                global_hunks += hunks.len();
+            }
+            valid_non_update_ops.push(false);
             continue;
         }
         match op {
             FileOp::Add { path, lines } => match resolve_new_file(ws, cwd, path) {
-                Ok((full, _)) if full.exists() => errors.push(format!(
-                    "{path}: already exists; use `*** Update File:` (or delete it first)"
-                )),
+                Ok((full, _)) if full.exists() => {
+                    errors.push(format!("{path}: already exists; use `*** Update File:` (or delete it first)"));
+                    valid_non_update_ops.push(false);
+                }
                 Ok((full, resolved)) => {
                     let rel = rel_of(ws, &full);
                     let eol = sibling_eol(&full);
@@ -690,8 +998,12 @@ pub fn apply_patch(
                         notes,
                         splices: None,
                     });
+                    valid_non_update_ops.push(true);
                 }
-                Err(e) => errors.push(format!("{path}: {e}")),
+                Err(e) => {
+                    errors.push(format!("{path}: {e}"));
+                    valid_non_update_ops.push(false);
+                }
             },
             FileOp::Delete { path } => match existing_path(ws, cwd, path) {
                 Ok((full, resolved)) => {
@@ -706,13 +1018,22 @@ pub fn apply_patch(
                         notes: resolved.into_iter().collect(),
                         splices: None,
                     });
+                    valid_non_update_ops.push(true);
                 }
-                Err(e) => errors.push(format!("{path}: {e}")),
+                Err(e) => {
+                    errors.push(format!("{path}: {e}"));
+                    valid_non_update_ops.push(false);
+                }
             },
             FileOp::Update { path, move_to, hunks } => {
-                if let Some(p) = plan_update(ws, cwd, path, move_to.as_deref(), hunks, &mut errors) {
+                let outcome = plan_update(ws, cwd, path, move_to.as_deref(), hunks, global_hunks, multi_file, &mut errors);
+                global_hunks += hunks.len();
+                valid_hunks_total += outcome.valid_hunks;
+                all_failed_ids.extend(outcome.failed_ids);
+                if let Some(p) = outcome.plan {
                     plans.push(p);
                 }
+                valid_non_update_ops.push(true);
             }
         }
     }
@@ -722,61 +1043,83 @@ pub fn apply_patch(
             errors.push(format!("{}: appears twice in the patch; put all its hunks under one `*** Update File:`", p.rel));
         }
     }
+
     if !errors.is_empty() {
-        return Err(format!(
-            "patch not applied - nothing was written ({} problem(s)):\n{}\nFix those hunks and send the whole patch again.",
-            errors.len(),
-            errors.iter().map(|e| format!("✖ {e}")).collect::<Vec<_>>().join("\n")
-        ));
-    }
-    if !dry_run {
-        let mut done: Vec<&PlannedFile> = Vec::new();
-        for p in &plans {
-            let res = match &p.new_text {
-                Some(t) => {
-                    if let Some(parent) = p.full.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    std::fs::write(&p.full, t.as_bytes()).and_then(|_| match &p.remove_after {
-                        Some(old) => std::fs::remove_file(old),
-                        None => Ok(()),
-                    })
-                }
-                None => std::fs::remove_file(&p.full),
-            };
-            if let Err(e) = res {
-                // Restore the failing file if a move partially wrote the destination.
-                if let Some(ref old_path) = p.remove_after {
-                    let _ = std::fs::remove_file(&p.full);
-                    if let Some(ref orig) = p.original {
-                        let _ = std::fs::write(old_path, orig);
-                    }
-                }
-                for prev in done.iter().rev() {
-                    if let Some(ref old_path) = prev.remove_after {
-                        let _ = std::fs::remove_file(&prev.full);
-                        if let Some(ref orig) = prev.original {
-                            let _ = std::fs::write(old_path, orig);
+        // Partial mode: split into valid ops (apply immediately) and failed ops (stage for retry).
+        if partial && (valid_hunks_total > 0 || !plans.is_empty()) {
+            let mut valid_ops: Vec<FileOp> = Vec::new();
+            let mut failed_ops: Vec<FileOp> = Vec::new();
+            let mut gid = 0usize;
+            for (op, &ok_flag) in ops.clone().into_iter().zip(&valid_non_update_ops) {
+                match op {
+                    FileOp::Update { path, move_to, hunks } => {
+                        let (mut vh, mut fh) = (Vec::new(), Vec::new());
+                        for h in hunks {
+                            gid += 1;
+                            if all_failed_ids.contains(&gid) {
+                                fh.push(h);
+                            } else {
+                                vh.push(h);
+                            }
                         }
-                    } else if let Some(ref orig) = prev.original {
-                        let _ = std::fs::write(&prev.full, orig);
-                    } else {
-                        let _ = std::fs::remove_file(&prev.full);
+                        if !vh.is_empty() || (fh.is_empty() && move_to.is_some()) {
+                            valid_ops.push(FileOp::Update { path: path.clone(), move_to: move_to.clone(), hunks: vh });
+                        }
+                        if !fh.is_empty() {
+                            failed_ops.push(FileOp::Update { path, move_to: None, hunks: fh });
+                        }
+                    }
+                    other => {
+                        if ok_flag {
+                            valid_ops.push(other);
+                        } else {
+                            failed_ops.push(other);
+                        }
                     }
                 }
-                return Err(format!("failed writing {} ({e}); rolled back all changes", p.rel));
             }
-            done.push(p);
-        }
-        // Remember how rows moved, so anchors printed before this patch still resolve exactly.
-        for p in &plans {
-            match (&p.new_text, &p.original, &p.remove_after) {
-                (Some(new), Some(orig), None) => journal::record(&p.full, &String::from_utf8_lossy(orig), new, p.splices.clone()),
-                (Some(_), _, Some(old)) => journal::forget(old),
-                (None, _, _) => journal::forget(&p.full),
-                _ => {}
+            if !valid_ops.is_empty() {
+                let applied = apply_ops_inner(ws, valid_ops, cwd, dry_run, false, None)?;
+                let mut msg = applied;
+                if !failed_ops.is_empty() {
+                    let pid = stage_ops(cwd, failed_ops);
+                    msg.push_str(&format!(
+                        "\n⚠ {} failed hunk(s) skipped and staged as patch_id \"{pid}\":\n{}\nFix with: apply {{\"patch_id\": \"{pid}\", \"fix\": {{\"1\": \"...\"}}}}\n",
+                        errors.len(),
+                        errors.iter().map(|e| format!("✖ {e}")).collect::<Vec<_>>().join("\n")
+                    ));
+                }
+                return Ok(msg);
             }
         }
+
+        // Atomic failure: stage the patch when there is at least 1 valid hunk/file so the caller
+        // only has to send fixes for the failed hunk(s), not re-generate the whole patch.
+        let mut sorted_failed: Vec<usize> = all_failed_ids.iter().copied().collect();
+        sorted_failed.sort_unstable();
+        let stage_note = if (valid_hunks_total > 0 || !plans.is_empty()) && !sorted_failed.is_empty() {
+            let pid = match existing_patch_id {
+                Some(id) => id.to_string(),
+                None => stage_ops(cwd, ops),
+            };
+            let first = sorted_failed[0];
+            let drop_list = sorted_failed.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+            format!(
+                " {valid_hunks_total}/{global_hunks} hunks valid and staged as patch_id \"{pid}\".\nFix only failed hunk(s) with: apply {{\"patch_id\": \"{pid}\", \"fix\": {{\"{first}\": \"@@ A..B\\n+new code\"}}}} (or apply valid hunks with: apply {{\"patch_id\": \"{pid}\", \"drop\": [{drop_list}]}})"
+            )
+        } else {
+            "\nFix those hunks and send the whole patch again.".to_string()
+        };
+        return Err(format!(
+            "patch not applied - nothing was written ({} problem(s)):{}\n{}",
+            errors.len(),
+            if stage_note.starts_with(' ') { stage_note.as_str() } else { "" },
+            errors.iter().map(|e| format!("✖ {e}")).collect::<Vec<_>>().join("\n")
+        ) + if stage_note.starts_with('\n') { &stage_note } else { "" });
+    }
+
+    if !dry_run {
+        commit_plans(ws, &plans)?;
     }
     let mut out = if dry_run {
         format!("Dry run OK: {} file(s) would change (nothing written):\n", plans.len())

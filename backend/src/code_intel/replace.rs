@@ -351,6 +351,19 @@ pub fn replace_rules(ws: &Path, rules: &[(String, String, bool)], opts: &Replace
     for p in &plans {
         super::journal::record(&p.full, &String::from_utf8_lossy(&p.original), &p.new_text, None);
     }
+    super::journal::record_undo(
+        ws,
+        format!("replace ({} file(s))", plans.len()),
+        plans
+            .iter()
+            .map(|p| super::journal::UndoEntry {
+                full: p.full.clone(),
+                rel: p.rel.clone(),
+                before: Some(p.original.clone()),
+                after: Some(p.new_text.as_bytes().to_vec()),
+            })
+            .collect(),
+    );
 
     let mut out = format!("Replaced {total_count} occurrence(s) in {} file(s):\n", plans.len());
     for p in plans.iter().take(40) {

@@ -12,13 +12,14 @@ use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use walkdir::WalkDir;
 
-use super::doc::line_hash;
+use super::doc::{line_hash, Doc};
+use super::journal;
 use super::util::{
-    command, find_path_candidates, ignored_dir, norm_slashes, rel_of, resolve_with_cwd,
-    run_capture, top_level_dirs,
+    command, find_path_candidates, ignored_dir, norm_slashes, output_budget, rel_of,
+    resolve_with_cwd, run_capture, top_level_dirs,
 };
+use super::view::use_explicit_hashes;
 
 #[derive(Clone, Debug)]
 pub struct SearchOpts {
@@ -30,6 +31,7 @@ pub struct SearchOpts {
     pub context: usize,
     pub files_only: bool,
     pub limit: usize,
+    pub hashes: bool,
 }
 
 impl Default for SearchOpts {
@@ -43,6 +45,7 @@ impl Default for SearchOpts {
             context: 0,
             files_only: false,
             limit: 80,
+            hashes: false,
         }
     }
 }
@@ -363,12 +366,19 @@ pub(crate) fn collect_files(
             }
             continue;
         }
-        let walk = WalkDir::new(&root).sort_by_file_name().into_iter().filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            e.depth() == 0 || !(name.starts_with('.') || (e.file_type().is_dir() && ignored_dir(&name)))
-        });
+        let walk = ignore::WalkBuilder::new(&root)
+            .hidden(true)
+            .git_ignore(true)
+            .git_exclude(true)
+            .require_git(false)
+            .sort_by_file_path(|a, b| a.cmp(b))
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                e.depth() == 0 || !(e.file_type().is_some_and(|t| t.is_dir()) && ignored_dir(&name))
+            })
+            .build();
         for e in walk.flatten() {
-            if !e.file_type().is_file() {
+            if !e.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
             let rel = rel_of(ws, e.path());
@@ -469,7 +479,11 @@ fn run_search_pass(
 /// Search; when a regex finds nothing (or doesn't compile) but the query holds regex
 /// metacharacters, retry once as a literal string and say so.
 pub fn search(ws: &Path, query: &str, opts: &SearchOpts) -> Result<String, String> {
-    let first = search_once(ws, query, opts);
+    search_budget(ws, query, opts, output_budget())
+}
+
+pub(crate) fn search_budget(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Result<String, String> {
+    let first = search_once(ws, query, opts, budget);
     let retry = !opts.literal
         && query.chars().any(|c| "()[]{}.*+?^$|\\".contains(c))
         && match &first {
@@ -480,12 +494,84 @@ pub fn search(ws: &Path, query: &str, opts: &SearchOpts) -> Result<String, Strin
         return first;
     }
     let lit = SearchOpts { literal: true, ..opts.clone() };
-    match search_once(ws, query, &lit) {
+    match search_once(ws, query, &lit, budget) {
         Ok(t) if !t.trim_end().ends_with("No matches found.") => {
             Ok(format!("(note: no regex matches; showing literal matches for `{query}`)\n{t}"))
         }
         _ => first,
     }
+}
+
+/// Run multiple search queries in parallel, splitting `output_budget()` fairly across them.
+pub fn search_many(ws: &Path, queries: &[(String, SearchOpts)]) -> Result<String, String> {
+    if queries.is_empty() {
+        return Err("`queries` is empty".into());
+    }
+    if queries.len() == 1 {
+        return search(ws, &queries[0].0, &queries[0].1);
+    }
+    let total = output_budget();
+    let per_budget = (total / queries.len()).max(1_200);
+    let results: Vec<Result<String, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = queries
+            .iter()
+            .map(|(q, opts)| {
+                let q = q.clone();
+                let opts = opts.clone();
+                s.spawn(move || search_budget(ws, &q, &opts, per_budget))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("search worker panicked".into()))).collect()
+    });
+    let mut out = String::new();
+    for (idx, ((q, _), res)) in queries.iter().zip(results).enumerate() {
+        if idx > 0 && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let header = format!("=== query: {q} ===\n");
+        let left = total.saturating_sub(out.len());
+        if left < 300 {
+            out.push_str(&format!("…[{} more query result(s) omitted due to budget]\n", queries.len() - idx));
+            break;
+        }
+        out.push_str(&header);
+        let body = match res {
+            Ok(t) => t,
+            Err(e) => format!("Error: {e}\n"),
+        };
+        let slice_max = (total.saturating_sub(out.len()) / (queries.len() - idx)).max(800).min(total.saturating_sub(out.len()));
+        if body.len() <= slice_max {
+            out.push_str(&body);
+        } else {
+            let mut cut = 0usize;
+            for line in body.lines() {
+                if cut > 0 && cut + line.len() + 48 > slice_max {
+                    break;
+                }
+                out.push_str(line);
+                out.push('\n');
+                cut += line.len() + 1;
+            }
+            out.push_str("…[truncated to fit multi-query budget]\n");
+        }
+    }
+    Ok(out)
+}
+
+/// Format a per-file histogram of omitted hits so the caller knows where remaining hits live.
+fn overflow_histogram(remaining: &[Hit]) -> String {
+    if remaining.is_empty() {
+        return String::new();
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (f, _, _) in remaining {
+        *counts.entry(f.as_str()).or_default() += 1;
+    }
+    let mut pairs: Vec<(&str, usize)> = counts.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let top: Vec<String> = pairs.iter().take(6).map(|(f, n)| format!("{f} ({n})")).collect();
+    let more = if pairs.len() > 6 { format!(" +{} files", pairs.len() - 6) } else { String::new() };
+    format!("…[+{} more hits across: {}{more}]\n", remaining.len(), top.join(", "))
 }
 
 /// How likely a file is to be what a code search is after: 0 source, 1 tests/config data,
@@ -514,7 +600,7 @@ fn signal_tier(rel: &str) -> u8 {
     }
     0
 }
-fn search_once(ws: &Path, query: &str, opts: &SearchOpts) -> Result<String, String> {
+fn search_once(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Result<String, String> {
     if query.trim().is_empty() {
         return Err("empty query".into());
     }
@@ -632,6 +718,7 @@ fn search_once(ws: &Path, query: &str, opts: &SearchOpts) -> Result<String, Stri
     } else {
         hits.len()
     };
+    let explicit_hashes = use_explicit_hashes(opts.hashes);
     if context > 0 {
         let ctx = context.min(10);
         // Group hit line numbers per file, preserving discovery order.
@@ -645,12 +732,14 @@ fn search_once(ws: &Path, query: &str, opts: &SearchOpts) -> Result<String, Stri
         }
         let mut shown_lines = 0usize;
         let max_lines = (limit * (2 * ctx + 1)).min(400);
+        let mut shown_hits = 0usize;
         for (file, mut hit_lines) in by_file {
             hit_lines.sort_unstable();
             hit_lines.dedup();
-            let Ok(text) = std::fs::read_to_string(ws.join(&file)) else { continue };
-            let flines: Vec<&str> = text.lines().collect();
-            let n = flines.len();
+            let full = ws.join(&file);
+            let Ok(text) = std::fs::read_to_string(&full) else { continue };
+            let doc = Doc::parse(&text);
+            let n = doc.lines.len();
             if n == 0 {
                 continue;
             }
@@ -667,23 +756,51 @@ fn search_once(ws: &Path, query: &str, opts: &SearchOpts) -> Result<String, Stri
                 }
                 windows.push((a, b));
             }
-            res.push_str(&format!("# {file}\n"));
+            let mut file_rows: Vec<usize> = Vec::new();
+            let mut file_body = String::new();
+            let mut capped = false;
             for (wi, (a, b)) in windows.iter().enumerate() {
                 if wi > 0 {
-                    res.push_str("--\n");
+                    file_body.push_str("--\n");
                 }
                 for ln in *a..=*b {
-                    if shown_lines >= max_lines || res.len() > 16_000 {
-                        res.push_str("…[more matches; narrow query, path, or --glob]\n");
-                        res.push_str(&noise_note);
-                        return Ok(res);
+                    if shown_lines >= max_lines || res.len() + file_body.len() + 180 > budget {
+                        capped = true;
+                        break;
                     }
-                    let raw = flines[ln - 1];
-                    let sep = if hit_lines.binary_search(&ln).is_ok() { "|" } else { "-" };
+                    let raw = &doc.lines[ln - 1];
+                    let is_hit = hit_lines.binary_search(&ln).is_ok();
+                    if is_hit {
+                        shown_hits += 1;
+                    }
+                    let sep = if is_hit { "|" } else { "-" };
                     let text: String = raw.chars().take(200).collect();
-                    res.push_str(&format!("{ln}#{}{sep}{text}\n", line_hash(raw)));
+                    if explicit_hashes {
+                        file_body.push_str(&format!("{ln}#{}{sep}{text}\n", line_hash(raw)));
+                    } else {
+                        file_body.push_str(&format!("{ln}{sep}{text}\n"));
+                    }
+                    file_rows.push(ln - 1);
                     shown_lines += 1;
                 }
+                if capped {
+                    break;
+                }
+            }
+            if !file_rows.is_empty() {
+                let rev_tag = journal::note_shown(&full, &doc, &file_rows)
+                    .map(|r| format!(" @r{r}"))
+                    .unwrap_or_default();
+                res.push_str(&format!("# {file}{rev_tag}\n{file_body}"));
+            }
+            if capped {
+                if shown_hits < hits.len() {
+                    res.push_str(&overflow_histogram(&hits[shown_hits.min(hits.len())..]));
+                } else {
+                    res.push_str("…[more matches; narrow query, path, or --glob]\n");
+                }
+                res.push_str(&noise_note);
+                return Ok(res);
             }
         }
         if split == hits.len() {
@@ -692,16 +809,53 @@ fn search_once(ws: &Path, query: &str, opts: &SearchOpts) -> Result<String, Stri
         }
     }
 
-    for (count, (file, line, raw)) in hits[split..].iter().enumerate() {
-        if count >= limit || res.len() > 12_000 {
-            res.push_str(&format!(
-                "…[{} more matches; narrow the query, path, --glob, or raise --limit]\n",
-                hits.len() - split - count
-            ));
+    // File-grouped flat hits: group under `# file @rN` headers to avoid repeating full paths on every line.
+    let mut flat_groups: Vec<(String, Vec<(usize, String)>)> = Vec::new();
+    for (file, line, raw) in &hits[split..] {
+        if let Some(entry) = flat_groups.iter_mut().find(|(f, _)| f == file) {
+            entry.1.push((*line, raw.clone()));
+        } else {
+            flat_groups.push((file.clone(), vec![(*line, raw.clone())]));
+        }
+    }
+    let mut count = 0usize;
+    let mut flat_capped = false;
+    for (file, file_hits) in &flat_groups {
+        let full = ws.join(file);
+        let doc_opt = std::fs::read_to_string(&full).ok().map(|t| Doc::parse(&t));
+        let mut file_rows: Vec<usize> = Vec::new();
+        let mut file_body = String::new();
+        for (line, raw) in file_hits {
+            if count >= limit || res.len() + file_body.len() + 180 > budget {
+                flat_capped = true;
+                break;
+            }
+            let text: String = raw.chars().take(200).collect();
+            if explicit_hashes {
+                file_body.push_str(&format!("{line}#{}| {}\n", line_hash(raw), text.trim_end()));
+            } else {
+                file_body.push_str(&format!("{line}| {}\n", text.trim_end()));
+            }
+            if *line >= 1 {
+                file_rows.push(line - 1);
+            }
+            count += 1;
+        }
+        if !file_body.is_empty() {
+            let rev_tag = doc_opt
+                .as_ref()
+                .and_then(|d| journal::note_shown(&full, d, &file_rows))
+                .map(|r| format!(" @r{r}"))
+                .unwrap_or_default();
+            res.push_str(&format!("# {file}{rev_tag}\n{file_body}"));
+        }
+        if flat_capped {
+            let rem_start = (split + count).min(hits.len());
+            if rem_start < hits.len() {
+                res.push_str(&overflow_histogram(&hits[rem_start..]));
+            }
             break;
         }
-        let text: String = raw.chars().take(200).collect();
-        res.push_str(&format!("{file}:{line}#{}| {}\n", line_hash(raw), text.trim_end()));
     }
     res.push_str(&noise_note);
     Ok(res)

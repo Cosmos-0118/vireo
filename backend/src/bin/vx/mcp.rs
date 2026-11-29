@@ -9,13 +9,13 @@ use super::code_intel;
 
 /// Sent in the MCP `initialize` reply and shown in every session, so it stays a short pointer;
 /// argument shapes and edge cases live in each tool's schema, which hosts load only on use.
-const MCP_INSTRUCTIONS: &str = "vx: repo map/search/view, anchored edits and build checks. Schemas may be deferred: load map, search, view, symbol, edit, replace, apply, check together before first use. Anchors `N#hh` come from view/search/edit; edits return fresh ones, so never re-view after editing.";
+const MCP_INSTRUCTIONS: &str = "vx: repo map/search/view/xref/git/explore, anchored edits, undo, and build checks. Schemas may be deferred: load map, search, view, xref, git, explore, edit, apply, check together before first use. Lines `N|code` are implicitly hash-bound to `@rN` in the session journal, so plain line numbers auto-relocate across edits without re-reading; `N#hh` and `N@rV` also work.";
 
 pub fn mcp_tools(read_only: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": "map",
-            "description": "Ranked repo file/symbol map. Narrow by query or dir (auto-resolves unique subdir names).",
+            "description": "Ranked repo file/symbol map (cached incremental index). Narrow by query or dir (auto-resolves unique subdir names).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -27,35 +27,87 @@ pub fn mcp_tools(read_only: bool) -> Value {
         }),
         json!({
             "name": "view",
-                "description": "Read files as N#hash|code: one file (full, range A..B, ranges A..B,C..D, or Symbol) or several via `specs` (e.g. [\"a.ts:10..30\", \"b.ts:foo\"]); the output budget is shared fairly, so every file gets shown. `outline: true` (with `path` or `specs`) lists symbols with [start#h..end#h] ranges. Unique path suffixes auto-resolve.",
+            "description": "Read files as N|code (with header `@rN` revision; plain line numbers auto-relocate across edits). Target may be range A..B, comma-separated ranges, Symbol, or `@line` (expands to enclosing symbol). `fold: true` collapses multi-line function bodies. Batch via `specs` (supports `a.ts:10..30`, `b.ts:foo`, `c.ts?outline`, `d.ts?fold`). `outline: true` lists symbols with ranges.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "File path (omit if using `specs`)" },
-                    "target": { "type": "string", "description": "Optional line range (40..90), comma-separated ranges (10..30,80..100), or symbol name" },
-                    "specs": { "type": "array", "items": { "type": "string" }, "description": "Optional batch list of `file[:range_or_symbol]` specs" },
-                    "outline": { "type": "boolean", "description": "If true, return symbol/heading outline with [start#h..end#h] ranges" }
+                    "target": { "type": "string", "description": "Optional line range (40..90), comma-separated ranges, symbol name, or `@line` (enclosing symbol)" },
+                    "specs": { "type": "array", "items": { "type": "string" }, "description": "Optional batch list of `file[:range_or_symbol][?outline|?fold]` specs" },
+                    "outline": { "type": "boolean", "description": "If true, return symbol/heading outline with line ranges" },
+                    "fold": { "type": "boolean", "description": "If true, collapse multi-line function/method bodies to single signature lines" },
+                    "hashes": { "type": "boolean", "description": "If true, print explicit N#hh| hashes on every line" }
                 }
             },
             "annotations": { "readOnlyHint": true }
         }),
         json!({
             "name": "search",
-            "description": "Anchored regex/literal search across the workspace. Accepts path scope, single or multiple globs (auto-recovers omitted monorepo prefixes like `src/**`), context lines with anchors, and files-only mode.",
+            "description": "File-grouped regex/literal search across the workspace (`# file @rN` + `N|code`). Accepts `query` or parallel batch `queries: [...]`, path scope, globs (auto-recovers omitted monorepo prefixes like `src/**`), context lines, and files-only mode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Regex (or literal if literal=true) pattern" },
+                    "queries": { "type": "array", "description": "Run multiple queries in parallel under a shared output budget (strings or {query, path?, glob?, literal?, ...} objects)", "items": {} },
                     "path": { "type": "string", "description": "Optional directory or file path scope" },
                     "glob": { "type": "string", "description": "Optional file glob, e.g. *.tsx or frontend/src/**" },
                     "globs": { "type": "array", "items": { "type": "string" }, "description": "Optional list of file globs (supports !exclude)" },
                     "literal": { "type": "boolean", "description": "Treat query as a fixed literal string (no regex escaping)" },
                     "ignore_case": { "type": "boolean", "description": "Case-insensitive search" },
-                    "context": { "type": "integer", "description": "Lines of anchored context around each match (0..10)" },
+                    "context": { "type": "integer", "description": "Lines of context around each match (0..10)" },
                     "files_only": { "type": "boolean", "description": "List matching files with hit counts instead of lines" },
-                    "limit": { "type": "integer", "description": "Max hits/files to return (default 80, max 500)" }
+                    "limit": { "type": "integer", "description": "Max hits/files to return (default 80, max 500)" },
+                    "hashes": { "type": "boolean", "description": "If true, print explicit N#hh| hashes on every line" }
                 },
-                "required": ["query"]
+                "required": []
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "xref",
+            "description": "Instant zero-LSP cross-reference, call graph, and test-impact engine powered by tree-sitter + rg. Comments/strings are filtered out and every hit shows its AST role ([CALL]/[TYPE]/[IMPORT]/[FIELD]/[TEST]) and enclosing function.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Symbol name or Container::name" },
+                    "mode": { "type": "string", "enum": ["def", "refs", "callers", "callees", "impact"], "description": "Default `refs`" },
+                    "path": { "type": "string", "description": "Optional file or directory scope" },
+                    "limit": { "type": "integer", "description": "Max hits to return (default 80)" }
+                },
+                "required": ["symbol"]
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "git",
+            "description": "Anchored Git intelligence: `status`, `diff` (with live line numbers, `@rN` revisions, and changed symbols — editable immediately without calling view), coalesced `blame` (ranges or symbols), and compact `log`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "diff", "blame", "log"], "description": "Default `status`" },
+                    "path": { "type": "string", "description": "Optional file or directory path" },
+                    "target": { "type": "string", "description": "For `blame`: optional line range A..B, Symbol, or @line" },
+                    "base": { "type": "string", "description": "For `diff`/`log`: base ref or `staged`" },
+                    "staged": { "type": "boolean", "description": "For `diff`: show staged changes (--cached)" },
+                    "stat": { "type": "boolean", "description": "For `log`: include diffstat" },
+                    "limit": { "type": "integer", "description": "For `log`: max commits (default 15)" }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "explore",
+            "description": "Run multiple read-only queries (`map`, `outline`, `view`, `search`, `xref`, `git`, read-only `ast`) concurrently in ONE tool call under a fairly split output budget.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Up to 12 read-only step objects, each with `op` (map|outline|view|search|xref|git|ast) plus that op's parameters",
+                        "items": { "type": "object" }
+                    }
+                },
+                "required": ["steps"]
             },
             "annotations": { "readOnlyHint": true }
         }),
@@ -64,14 +116,18 @@ pub fn mcp_tools(read_only: bool) -> Value {
         tools.extend([
             json!({
                 "name": "apply",
-                "description": "Apply a multi-file V4A patch atomically (`*** Update File:` / `*** Add File:` / `*** Delete File:`). Hunks: anchored `@@ 12#ab..15#cd`, `@@ after 12#ab`, `@@ before 12#ab`, `@@ delete 12#ab..15#cd` (write ONLY `+` lines; the anchors name the replaced lines, so `@@ 12#ab` replaces line 12: use `@@ after 12#ab` to insert); by symbol `@@ symbol Foo::bar` (+lines replace it), `@@ after symbol Foo`, `@@ before symbol Foo`, `@@ delete symbol Foo`; anchor-free `@@ top`, `@@ bottom`, `@@ after imports` (skips imports already present); classic `@@` context hunks (` `, `-`, `+`). Anchors refer to pre-patch lines. Add File matches neighbouring line endings. Paths auto-resolve unique suffixes.",
+                "description": "Apply a multi-file V4A patch atomically (`*** Update File:` / `*** Add File:` / `*** Delete File:`). Hunks: anchored `@@ 12..15` / `@@ 12#ab..15#cd` / `@@ 12@r2..15@r2`, `@@ after 12`, `@@ before 12`, `@@ delete 12..15`; by symbol `@@ symbol Foo::bar`; anchor-free `@@ top`, `@@ bottom`, `@@ after imports`; or classic `@@` context hunks. On partial failure, valid hunks stage under `patch_id` — retry ONLY failed hunks via `{patch_id, fix: {\"7\": \"...\"}, drop: [9]}` instead of resending the whole patch. Set `partial: true` to apply valid hunks immediately and stage only failed ones.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "patch": { "type": "string" },
-                        "dry_run": { "type": "boolean" }
+                        "patch": { "type": "string", "description": "V4A patch text (omit when using `patch_id`)" },
+                        "patch_id": { "type": "string", "description": "Staged patch id (e.g. `p1`) from an earlier failed apply or ast dry_run" },
+                        "fix": { "type": "object", "description": "Map of 1-based failed hunk id string -> replacement hunk text (e.g. {\"7\": \"@@ 142..145\\n+new\"})" },
+                        "drop": { "type": "array", "items": { "type": "integer" }, "description": "1-based hunk ids to drop from the staged patch" },
+                        "dry_run": { "type": "boolean" },
+                        "partial": { "type": "boolean", "description": "If true, apply valid hunks immediately and stage only failed hunks" }
                     },
-                    "required": ["patch"]
+                    "required": []
                 },
                 "annotations": { "readOnlyHint": false }
             }),
@@ -119,9 +175,25 @@ pub fn mcp_tools(read_only: bool) -> Value {
                             "op": { "type": "string", "enum": ["replace", "insert_after", "insert_before", "delete"] },
                             "end": { "type": "string" }
                         } } },
-                        "symbol": { "type": "string", "description": "Instead of anchors: edit a whole symbol by name (op replace / insert_after / delete)" }
+                        "symbol": { "type": "string", "description": "Instead of anchors: edit a whole symbol by name (op replace / insert_after / delete)" },
+                        "partial": { "type": "boolean", "description": "For `edits` or `patch`: apply valid entries immediately and stage failed ones under a patch_id" }
                     },
                     "required": []
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "undo",
+                "description": "Atomically roll back the last `vx` mutating operation(s) (edit/apply/replace/ast/create) without touching unrelated uncommitted user changes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "steps": { "type": "integer", "description": "Number of recent operations to undo (default 1)" },
+                        "path": { "type": "string", "description": "Optional file path to undo only that file's latest edit" },
+                        "list": { "type": "boolean", "description": "If true, list available undo operations" },
+                        "dry_run": { "type": "boolean", "description": "Preview what would be restored without writing" },
+                        "force": { "type": "boolean", "description": "Undo even if a file was modified externally since the operation" }
+                    }
                 },
                 "annotations": { "readOnlyHint": false }
             }),
@@ -142,17 +214,20 @@ pub fn mcp_tools(read_only: bool) -> Value {
             }),
             json!({
                 "name": "check",
-                "description": "Run build/typecheck/tests (auto-detected or custom `cmd`) and return deduplicated anchored errors, rustc labels/notes, and failing test output. A check still running after `wait` seconds (default 60) keeps running in the background and returns a job id: call again with {job} to wait for it.",
+                "description": "Run build/typecheck/tests (auto-detected, custom `cmd`, or targeted `test_for`) and return deduplicated anchored errors with enclosing symbol context, rustc labels/notes, and failing test output. Supports `focus: \"changed\"` (dirty files first) and job control (`action: \"list\" | \"cancel\"`, `job`).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "cmd": { "type": "string", "description": "Optional command, e.g. `cargo test -p vireo`. In a monorepo, npm/cargo/go/... commands run in the one top-level folder holding their manifest when the root has none" },
-                        "dir": { "type": "string", "description": "Folder to run in (auto-detected checks or `cmd`); unique names like `frontend` auto-resolve" },
+                        "cmd": { "type": "string", "description": "Optional command, e.g. `cargo test -p vireo`" },
+                        "dir": { "type": "string", "description": "Folder to run in; unique names like `frontend` auto-resolve" },
+                        "test_for": { "type": "string", "description": "File path or symbol name: auto-select and run only covering tests" },
+                        "focus": { "type": "string", "enum": ["changed"], "description": "Prioritize diagnostics in files edited in this session or git-dirty" },
+                        "action": { "type": "string", "enum": ["list", "cancel"], "description": "List or cancel background check jobs" },
                         "raw": { "type": "boolean" },
                         "warnings": { "type": "boolean" },
                         "timeout": { "type": "integer", "description": "Hard kill after this many seconds in total (default 900)" },
                         "wait": { "type": "integer", "description": "Seconds to wait before returning a background job id (default 60)" },
-                        "job": { "type": "string", "description": "Job id from an earlier `⏳ still running` reply: wait for that check and report it" }
+                        "job": { "type": "string", "description": "Job id from an earlier `⏳ still running` reply (or `all` with action=`cancel`)" }
                     }
                 },
                 "annotations": { "readOnlyHint": false }
@@ -194,17 +269,21 @@ pub fn mcp_tools(read_only: bool) -> Value {
             }),
             json!({
                 "name": "ast",
-                "description": "Structural (ast-grep) search, optionally rewrite with `rewrite` (use $VAR metavariables). Set dry_run to preview a rewrite.",
+                "description": "Structural (ast-grep) search & rewrite with optional `inside`, `has`, `not`, and `kind` constraints. Setting `dry_run: true` with `rewrite` stages matches under a `patch_id` so you can selectively apply or drop indices.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "pattern": { "type": "string", "description": "ast-grep pattern, e.g. `$X.unwrap()`" },
+                        "pattern": { "type": "string", "description": "ast-grep pattern, e.g. `$X.unwrap()` (optional if `kind` is set)" },
                         "rewrite": { "type": "string", "description": "Optional rewrite template" },
+                        "inside": { "type": "string", "description": "Optional enclosing ancestor pattern constraint" },
+                        "has": { "type": "string", "description": "Optional descendant pattern constraint" },
+                        "not": { "type": "string", "description": "Optional negative pattern constraint" },
+                        "kind": { "type": "string", "description": "Optional tree-sitter node kind filter (e.g. `call_expression`)" },
                         "lang": { "type": "string" },
                         "path": { "type": "string" },
                         "dry_run": { "type": "boolean" }
                     },
-                    "required": ["pattern"]
+                    "required": []
                 },
                 "annotations": { "readOnlyHint": false }
             }),
@@ -254,7 +333,8 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
                     o.insert("source".into(), json!("agent"));
                 }
             }
-            if read_only && !matches!(name, "map" | "view" | "search") {
+            let is_ro_ast = name == "ast" && args.get("rewrite").and_then(|v| v.as_str()).is_none_or(|r| r.is_empty());
+            if read_only && !matches!(name, "map" | "view" | "search" | "xref" | "git" | "explore") && !is_ro_ast {
                 return ok(json!({
                     "content": [{ "type": "text", "text": format!("Error: `{name}` is disabled in read-only mode") }],
                     "isError": true
@@ -262,7 +342,7 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
             }
             let (op, payload) = match name {
                 "view" if args["outline"].as_bool() == Some(true) => ("outline", args),
-                "map" | "view" | "search" | "apply" | "replace" | "edit" | "symbol" | "check" | "create" | "ast" | "release" => (name, args),
+                "map" | "view" | "search" | "xref" | "git" | "explore" | "undo" | "apply" | "replace" | "edit" | "symbol" | "check" | "create" | "ast" | "release" => (name, args),
                 other => {
                     return ok(json!({
                         "content": [{ "type": "text", "text": format!("Error: unknown tool `{other}`") }],
@@ -292,10 +372,16 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
 /// `search`) can't block the requests queued behind it on the single stdio pipe.
 fn runs_concurrently(req: &Value) -> bool {
     let p = &req["params"];
+    let name = p["name"].as_str();
+    let args = &p["arguments"];
+    let ro_ast = name == Some("ast")
+        && (args.get("rewrite").and_then(|v| v.as_str()).is_none_or(|r| r.is_empty())
+            || args["dry_run"].as_bool() == Some(true));
     req["method"] == "tools/call"
-        && (matches!(p["name"].as_str(), Some("map" | "view" | "search" | "check"))
+        && (matches!(name, Some("map" | "view" | "search" | "check" | "xref" | "git" | "explore"))
+            || ro_ast
             // Read-only release stages (preflight can run a long build) must not block the pipe.
-            || (p["name"] == "release" && matches!(p["arguments"]["action"].as_str().unwrap_or("status"), "status" | "preflight" | "verify" | "activity")))
+            || (name == Some("release") && matches!(args["action"].as_str().unwrap_or("status"), "status" | "preflight" | "verify" | "activity")))
 }
 
 fn send(line: &Value) -> bool {
@@ -395,6 +481,7 @@ fn adopt_workspace(ws: &RwLock<PathBuf>, req: &Value) {
 /// launch directory that isn't a git repo (an IDE's install folder) rebinds to the repo that
 /// the first absolute path in a tool call lives in.
 pub fn run_mcp(ws: &Path, read_only: bool, locked: bool) {
+    code_intel::set_mcp_mode(true);
     let stdin = std::io::stdin();
     let ws: Arc<RwLock<PathBuf>> = Arc::new(RwLock::new(ws.to_path_buf()));
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();

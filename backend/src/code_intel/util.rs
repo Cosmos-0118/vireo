@@ -4,10 +4,34 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static PATH_PROVIDER: OnceLock<fn() -> OsString> = OnceLock::new();
+static MCP_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Mark this process as serving MCP (tighter output budget so hosts never spill to side files).
+#[allow(dead_code)]
+pub fn set_mcp_mode(on: bool) {
+    MCP_MODE.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn is_mcp_mode() -> bool {
+    MCP_MODE.load(Ordering::Relaxed)
+}
+
+/// Unified byte budget across view, outline, search, map, ast, check, xref, git, and explore.
+/// MCP hosts spill outputs to side files around 10-12 KB, so MCP caps at 9,500 bytes while CLI
+/// allows 16,000 bytes. `VX_MAX_BYTES` overrides either.
+pub(crate) fn output_budget() -> usize {
+    if let Ok(v) = std::env::var("VX_MAX_BYTES") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            return n.clamp(2_000, 64_000);
+        }
+    }
+    if is_mcp_mode() { 9_500 } else { 16_000 }
+}
 
 /// Source of the PATH used when spawning helper tools (rg, ast-grep, build commands). Optional;
 /// the provider is expected to cache. Only the main app calls this; the `vx` bin includes this
@@ -570,8 +594,11 @@ pub(crate) fn top_level_dirs(ws: &Path) -> Vec<String> {
     dirs
 }
 
+/// No-op hook retained for callers that mutate directory structure.
+pub(crate) fn invalidate_entries_cache() {}
+
 /// Workspace-relative `(path, is_dir)` entries (gitignore-aware, capped). Deliberately uncached:
-/// writes resolve through this and must see a file created a moment ago (ambiguity checks).
+/// writes resolve through this and must immediately see any file created externally (ambiguity checks).
 fn workspace_entries(ws: &Path) -> Vec<(String, bool)> {
     let walk = ignore::WalkBuilder::new(ws)
         .hidden(true)
