@@ -67,6 +67,14 @@ function releaseRun<T>(action: string, opts: ReleaseRunOpts = {}): Promise<T> {
   });
 }
 
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  available: boolean;
+  /** The app can download and install it itself; otherwise open `release_url`. */
+  can_install: boolean;
+  release_url: string;
+}
 export interface RateWindow {
   used_percent: number;
   window_minutes: number;
@@ -412,6 +420,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ patch, cached, reverse }),
     }),
+  updateCheck: () => jsonFetch<UpdateInfo>('/api/update/check'),
+  updateInstall: () => jsonFetch<{ ok: boolean }>('/api/update/install', { method: 'POST' }),
   openExternalUrl: (url: string) =>
     jsonFetch<CommandRes>('/api/git/open-external', {
       method: 'POST',

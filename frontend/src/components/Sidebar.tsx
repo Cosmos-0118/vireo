@@ -7,6 +7,7 @@ import {
   Search,
 } from 'lucide-react';
 import { useKeybindings, withShortcut } from '../keybindings';
+import { UpdateButton } from './UpdateButton';
 import type { CommitFileChange, GitStatusRes } from '../types';
 const FileExplorer = lazy(() => import('./FileExplorer').then((m) => ({ default: m.FileExplorer })));
 const SearchPane = lazy(() => import('./SearchPane').then((m) => ({ default: m.SearchPane })));
@@ -151,14 +152,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <Rocket size={19} />
         </button>
 
-        <button
-          onClick={onOpenShortcuts}
-          className="mt-auto w-9 h-9 flex items-center justify-center rounded-lg cursor-pointer transition-colors text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-          title={withShortcut('Keyboard Shortcuts', 'openShortcuts')}
-          aria-label="Keyboard Shortcuts"
-        >
-          <Keyboard size={19} />
-        </button>
+        <div className="mt-auto flex flex-col items-center gap-2">
+          <UpdateButton onToast={onToast} />
+          <button
+            onClick={onOpenShortcuts}
+            className="w-9 h-9 flex items-center justify-center rounded-lg cursor-pointer transition-colors text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            title={withShortcut('Keyboard Shortcuts', 'openShortcuts')}
+            aria-label="Keyboard Shortcuts"
+          >
+            <Keyboard size={19} />
+          </button>
+        </div>
       </div>
 
       {/* Sidebar Pane Content */}

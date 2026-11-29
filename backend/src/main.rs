@@ -17,6 +17,7 @@ mod secrets;
 mod state;
 mod tasks;
 mod usage;
+mod update;
 mod watcher;
 
 use axum::{
@@ -361,6 +362,8 @@ fn build_router(
             post(tasks::save_custom_task).delete(tasks::delete_custom_task),
         )
         .route("/api/release", post(release::run))
+        .route("/api/update/check", get(update::check))
+        .route("/api/update/install", post(update::install))
         .route("/api/git/status", get(git::get_status))
         .route("/api/git/diff", get(git::get_diff))
         .route("/api/git/stage", post(git::stage_files))

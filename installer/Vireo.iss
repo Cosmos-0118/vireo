@@ -71,6 +71,9 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: postinstall skipifsilent nowait
+; In-app updates run Setup with /VERYSILENT /relaunch=1 after Vireo quits: start it again,
+; un-elevated even if Setup asked for admin rights.
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: RelaunchRequested
 
 [InstallDelete]
 ; Remove files from an earlier build only when the chosen folder was registered by a
@@ -78,6 +81,11 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: po
 Type: filesandordirs; Name: "{app}\*"; Check: AppFolderIsOurs
 
 [Code]
+function RelaunchRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
+
 function RegisteredInstallFolder(const Root: Integer): string;
 var
   Value: string;
