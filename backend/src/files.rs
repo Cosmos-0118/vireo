@@ -330,8 +330,8 @@ pub async fn read_file(
     let mtime = mtime_ms(&meta);
     let binary = |path: String| ReadFileRes { path, content: String::new(), size: total, mtime, binary: true };
 
-    // Images, audio and video are rendered from `/api/files/raw`: don't read their bytes here.
-    if is_media_path(&full) {
+    // Files with a dedicated viewer read `/api/files/raw` themselves: don't read their bytes here.
+    if is_viewer_path(&full) {
         return Ok(Json(binary(q.path)));
     }
     let mut reader = file.take(CAP);
@@ -360,27 +360,40 @@ fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-/// Formats the viewer renders natively (`<img>` / `<video>` / `<audio>`). Kept in sync with
+/// Files with a dedicated viewer (image / video / audio / PDF / font / ZIP-family archive), which
+/// read raw bytes from `/api/files/raw` instead of `read_file`. Kept in sync with
 /// `frontend/src/utils/media.ts`. SVG is absent on purpose: it is text and opens in the editor.
-const MEDIA_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "jfif", "pjpeg", "gif", "webp", "avif", "bmp", "ico", "apng", "mp4", "m4v",
-    "webm", "ogv", "mov", "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus",
+const VIEWER_EXTS: &[&str] = &[
+    // images
+    "png", "jpg", "jpeg", "jfif", "pjpeg", "gif", "webp", "avif", "bmp", "ico", "apng",
+    // video / audio
+    "mp4", "m4v", "webm", "ogv", "mov", "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus",
+    // documents / fonts
+    "pdf", "ttf", "otf", "woff", "woff2",
+    // ZIP containers
+    "zip", "jar", "war", "ear", "aar", "apk", "aab", "ipa", "xpi", "docx", "xlsx", "pptx", "odt",
+    "ods", "odp", "epub", "nupkg", "vsix", "whl", "appx", "msix", "kmz", "3mf",
 ];
 
-fn is_media_path(p: &Path) -> bool {
+fn is_viewer_path(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| MEDIA_EXTS.iter().any(|m| m.eq_ignore_ascii_case(e)))
+        .is_some_and(|e| VIEWER_EXTS.iter().any(|m| m.eq_ignore_ascii_case(e)))
 }
 
-/// Real MIME type for renderable media (and SVG, for Markdown previews); anything else is served as
-/// opaque bytes for the hex viewer, so the webview never interprets it.
+/// Real MIME type for what the webview renders itself (media, PDF, fonts, and SVG for Markdown
+/// previews); anything else is served as opaque bytes, so the webview never interprets it.
 fn raw_content_type(p: &Path) -> String {
     let svg = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-    if svg || is_media_path(p) {
+    if svg || is_viewer_path(p) {
         let mime = mime_guess::from_path(p).first_or_octet_stream();
         let t = mime.type_();
-        if t == mime_guess::mime::IMAGE || t == mime_guess::mime::VIDEO || t == mime_guess::mime::AUDIO {
+        if t == mime_guess::mime::IMAGE
+            || t == mime_guess::mime::VIDEO
+            || t == mime_guess::mime::AUDIO
+            || t == mime_guess::mime::FONT
+            || mime == mime_guess::mime::APPLICATION_PDF
+        {
             return mime.to_string();
         }
     }
@@ -454,11 +467,18 @@ pub async fn read_raw(
         return Err((StatusCode::NOT_FOUND, "Not a file".into()));
     }
     let total = meta.len();
+    let content_type = raw_content_type(&full);
     let builder = axum::response::Response::builder()
-        .header(header::CONTENT_TYPE, raw_content_type(&full))
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, "sandbox")
         .header(header::ACCEPT_RANGES, "bytes");
+    // `sandbox` keeps SVG scripts inert if opened directly, but it also disables the built-in PDF
+    // viewer, which renders in its own sandboxed process and runs no script in our origin.
+    let builder = if content_type == "application/pdf" {
+        builder.header(header::X_FRAME_OPTIONS, "SAMEORIGIN")
+    } else {
+        builder.header(header::CONTENT_SECURITY_POLICY, "sandbox")
+    }
+    .header(header::CONTENT_TYPE, content_type);
     let range = parse_byte_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), total);
     let (builder, start, len) = match range {
         ByteRange::Full => (builder.status(StatusCode::OK), 0, total),

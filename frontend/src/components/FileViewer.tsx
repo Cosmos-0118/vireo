@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState }
 import { Binary, ExternalLink, FolderSearch, Scan, ZoomIn, ZoomOut } from 'lucide-react';
 import { api } from '../api';
 import { formatBytes, rawUrl, type MediaKind } from '../utils/media';
+import { listZip, ZIP_METHODS, type ZipEntry } from '../utils/zipIndex';
 
 /*
  * Viewers for files the text editor can't show. Everything is native: the webview decodes images,
@@ -479,7 +480,193 @@ function useSniff(path: string, size: number, version?: number) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Font: loaded through the FontFace API under a throwaway family name, removed on close.
+
+const FONT_SIZES = [12, 16, 20, 28, 40, 56, 72];
+const GLYPHS = [
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+  'abcdefghijklmnopqrstuvwxyz',
+  '0123456789 !?&@#$%*+-=/\\|()[]{}<>.,:;\'"`~^_',
+];
+
+function FontViewer({ src, onError }: { src: string; onError: () => void }) {
+  const [family, setFamily] = useState<string | null>(null);
+  const [text, setText] = useState('The quick brown fox jumps over the lazy dog');
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
+  useEffect(() => {
+    const fam = `vireo-preview-${Math.random().toString(36).slice(2)}`;
+    const face = new FontFace(fam, `url("${src}")`);
+    let alive = true;
+    face
+      .load()
+      .then((f) => {
+        if (!alive) return;
+        document.fonts.add(f);
+        setFamily(fam);
+      })
+      .catch(() => alive && onErrorRef.current());
+    return () => {
+      alive = false;
+      document.fonts.delete(face);
+    };
+  }, [src]);
+
+  if (!family) return <div className="flex-1" />;
+  const style = { fontFamily: `"${family}"` };
+  return (
+    <div className="flex-1 min-h-0 overflow-auto px-8 py-6 bg-[var(--bg-base)]">
+      <input
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        spellCheck={false}
+        placeholder="Type to preview"
+        className="w-full max-w-3xl mb-6 h-8 px-3 rounded-md border border-[var(--border)] bg-[var(--bg-elevated)] outline-none text-[13px] text-[var(--text-primary)]"
+      />
+      <div style={style} className="text-[var(--text-primary)]">
+        {FONT_SIZES.map((s) => (
+          <div key={s} className="flex items-baseline gap-4 py-1">
+            <span className="w-8 shrink-0 text-right font-sans text-[10.5px] text-[var(--text-dim)] tabular-nums">{s}</span>
+            <span className="whitespace-nowrap" style={{ fontSize: s, lineHeight: 1.25 }}>
+              {text || ' '}
+            </span>
+          </div>
+        ))}
+        <div className="mt-6 pt-5 border-t border-[var(--divider)] space-y-2 text-[28px] leading-snug break-all">
+          {GLYPHS.map((g) => (
+            <div key={g}>{g}</div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// ZIP-family archives: read only the central directory (end of file) via Range requests.
+
+const ENTRY_H = 24;
+
+function ArchiveViewer({
+  path,
+  size,
+  version,
+  onInfo,
+  onError,
+}: {
+  path: string;
+  size: number;
+  version?: number;
+  onInfo: (s: string) => void;
+  onError: () => void;
+}) {
+  const [data, setData] = useState<{ entries: ZipEntry[]; count: number; truncated: boolean } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [filter, setFilter] = useState('');
+  const [scroll, setScroll] = useState(0);
+  const [viewH, setViewH] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const cb = useRef({ onInfo, onError });
+  cb.current = { onInfo, onError };
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setData(null);
+    setError(null);
+    listZip(rawUrl(path, version), size, ctrl.signal)
+      .then((d) => {
+        setData(d);
+        const files = d.entries.filter((e) => !e.dir);
+        const total = files.reduce((n, e) => n + e.size, 0);
+        cb.current.onInfo(`${files.length.toLocaleString()} files · ${formatBytes(total)} unpacked`);
+      })
+      .catch((e: Error) => {
+        if (e.name === 'AbortError') return;
+        setError(e.message);
+        cb.current.onError();
+      });
+    return () => ctrl.abort();
+  }, [path, size, version]);
+
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setViewH(el.clientHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [data]);
+
+  const shown = (() => {
+    if (!data) return [];
+    const q = filter.trim().toLowerCase();
+    return q ? data.entries.filter((e) => e.name.toLowerCase().includes(q)) : data.entries;
+  })();
+
+  if (error) return <div className="flex-1 flex items-center justify-center text-xs text-[var(--removed-fg)]">{error}</div>;
+  if (!data) return <div className="flex-1 flex items-center justify-center text-xs text-[var(--text-dim)]">Reading archive…</div>;
+
+  const first = Math.floor(scroll / ENTRY_H);
+  const last = Math.min(shown.length, first + Math.ceil(viewH / ENTRY_H) + 1);
+  const rows = [];
+  for (let i = first; i < last; i++) {
+    const e = shown[i];
+    const slash = e.name.lastIndexOf('/', e.dir ? e.name.length - 2 : e.name.length);
+    rows.push(
+      <div key={i} className="flex items-center gap-4 px-4 hover:bg-[var(--bg-hover)]" style={{ height: ENTRY_H }}>
+        <span className="flex-1 min-w-0 truncate font-mono text-[12px]" title={e.name}>
+          <span className="text-[var(--text-dim)]">{e.name.slice(0, slash + 1)}</span>
+          <span className={e.dir ? 'text-[var(--text-muted)]' : 'text-[var(--text-primary)]'}>{e.name.slice(slash + 1)}</span>
+        </span>
+        <span className="w-20 text-right tabular-nums text-[11px] text-[var(--text-muted)]">{e.dir ? '' : formatBytes(e.size)}</span>
+        <span className="w-20 text-right tabular-nums text-[11px] text-[var(--text-dim)]">{e.dir ? '' : formatBytes(e.csize)}</span>
+        <span className="w-16 text-right text-[11px] text-[var(--text-dim)]">
+          {e.dir ? '' : ZIP_METHODS[e.method] ?? `#${e.method}`}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col">
+      <div className="flex items-center gap-4 h-8 px-4 border-b border-[var(--divider)] text-[11px] text-[var(--text-dim)] shrink-0">
+        <input
+          value={filter}
+          onChange={(e) => {
+            setFilter(e.target.value);
+            listRef.current?.scrollTo({ top: 0 });
+          }}
+          placeholder={`Filter ${data.entries.length.toLocaleString()} entries`}
+          spellCheck={false}
+          className="flex-1 min-w-0 h-6 bg-transparent outline-none text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-dim)]"
+        />
+        {data.truncated && <span>showing first {data.entries.length.toLocaleString()} of {data.count.toLocaleString()}</span>}
+        <span className="w-20 text-right">Size</span>
+        <span className="w-20 text-right">Packed</span>
+        <span className="w-16 text-right">Method</span>
+      </div>
+      <div ref={listRef} onScroll={(e) => setScroll(e.currentTarget.scrollTop)} className="flex-1 min-h-0 overflow-auto">
+        <div className="relative" style={{ height: shown.length * ENTRY_H }}>
+          <div className="absolute inset-x-0 top-0" style={{ transform: `translateY(${first * ENTRY_H}px)` }}>
+            {rows}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
 // Shell
+
+const KIND_LABEL: Record<MediaKind, string> = {
+  image: 'Image',
+  video: 'Video',
+  audio: 'Audio',
+  pdf: 'PDF document',
+  font: 'Font',
+  archive: 'Archive',
+};
 
 export default function FileViewer({
   path,
@@ -495,26 +682,23 @@ export default function FileViewer({
 }) {
   const [hex, setHex] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [dims, setDims] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
 
   const size = meta?.size ?? 0;
   const version = meta?.mtime;
   const showHex = !kind || hex || failed;
   const sniffed = useSniff(path, showHex && meta ? size : 0, version);
   const src = rawUrl(path, version);
+  const fail = () => setFailed(true);
 
   const osOpen = (mode: 'open' | 'reveal') =>
     api.osOpen(path, mode).catch((e: unknown) => onToast?.(e instanceof Error ? e.message : 'Failed to open', true));
 
   const label = failed
-    ? `Can't decode this ${kind} here`
+    ? `Can't read this ${kind === 'pdf' ? 'PDF' : kind} here`
     : showHex
     ? sniffed ?? 'Binary file'
-    : kind === 'image'
-    ? dims ?? 'Image'
-    : kind === 'video'
-    ? 'Video'
-    : 'Audio';
+    : info ?? KIND_LABEL[kind!];
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
@@ -552,13 +736,20 @@ export default function FileViewer({
       ) : showHex ? (
         <HexViewer path={path} size={size} version={version} />
       ) : kind === 'image' ? (
-        <ImageViewer src={src} onLoad={(w, h) => setDims(`${w} × ${h}`)} onError={() => setFailed(true)} />
+        <ImageViewer src={src} onLoad={(w, h) => setInfo(`${w} × ${h}`)} onError={fail} />
+      ) : kind === 'pdf' ? (
+        // The webview's built-in PDF viewer (search, zoom, page thumbnails, print).
+        <iframe src={src} title={path} className="flex-1 min-h-0 w-full border-0 bg-[var(--bg-base)]" />
+      ) : kind === 'font' ? (
+        <FontViewer src={src} onError={fail} />
+      ) : kind === 'archive' ? (
+        <ArchiveViewer path={path} size={size} version={version} onInfo={setInfo} onError={fail} />
       ) : (
         <div className="flex-1 min-h-0 flex items-center justify-center p-6">
           {kind === 'video' ? (
-            <video src={src} controls preload="metadata" onError={() => setFailed(true)} className="max-w-full max-h-full rounded" />
+            <video src={src} controls preload="metadata" onError={fail} className="max-w-full max-h-full rounded" />
           ) : (
-            <audio src={src} controls preload="metadata" onError={() => setFailed(true)} className="w-full max-w-xl" />
+            <audio src={src} controls preload="metadata" onError={fail} className="w-full max-w-xl" />
           )}
         </div>
       )}

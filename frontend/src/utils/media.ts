@@ -1,13 +1,19 @@
 /**
- * File kinds the viewer renders natively from `/api/files/raw` (no JS decoders, no extra deps).
- * Kept in sync with `MEDIA_EXTS` in `backend/src/files.rs`.
+ * File kinds with a dedicated viewer, fed from `/api/files/raw` (native decoders, no extra deps).
+ * Kept in sync with `VIEWER_EXTS` in `backend/src/files.rs`.
  */
-export type MediaKind = 'image' | 'video' | 'audio';
+export type MediaKind = 'image' | 'video' | 'audio' | 'pdf' | 'font' | 'archive';
 
-const KINDS: Record<string, MediaKind> = {};
+const KINDS: Record<string, MediaKind> = { pdf: 'pdf' };
 for (const e of ['png', 'jpg', 'jpeg', 'jfif', 'pjpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'apng']) KINDS[e] = 'image';
 for (const e of ['mp4', 'm4v', 'webm', 'ogv', 'mov']) KINDS[e] = 'video';
 for (const e of ['mp3', 'wav', 'ogg', 'oga', 'flac', 'm4a', 'aac', 'opus']) KINDS[e] = 'audio';
+for (const e of ['ttf', 'otf', 'woff', 'woff2']) KINDS[e] = 'font';
+for (const e of [
+  'zip', 'jar', 'war', 'ear', 'aar', 'apk', 'aab', 'ipa', 'xpi', 'docx', 'xlsx', 'pptx', 'odt',
+  'ods', 'odp', 'epub', 'nupkg', 'vsix', 'whl', 'appx', 'msix', 'kmz', '3mf',
+])
+  KINDS[e] = 'archive';
 
 const ext = (path: string) => {
   const name = path.slice(path.replace(/\\/g, '/').lastIndexOf('/') + 1);
