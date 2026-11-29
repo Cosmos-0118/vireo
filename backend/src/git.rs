@@ -1247,16 +1247,31 @@ fn parse_status_v2(bytes: &[u8]) -> StatusV2 {
 
 /// Line counts for untracked files (skips large / binary / non-UTF-8 files).
 fn count_untracked_lines(ws: &Path, paths: Vec<String>) -> HashMap<String, usize> {
+    /// Last count per file, keyed by full path and valid while (len, mtime) match: every
+    /// watcher flush refreshes status, and most untracked files did not change since the last.
+    type Counts = HashMap<PathBuf, (u64, Option<std::time::SystemTime>, Option<usize>)>;
+    static SEEN: Mutex<Option<Counts>> = Mutex::new(None);
+    let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = guard.get_or_insert_with(HashMap::new);
+    let mut live = Counts::new();
+
     let mut m = HashMap::new();
     // Bound the work per status refresh: a tree of thousands of untracked files (build output,
     // datasets) must not make every refresh read hundreds of MB.
     let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
     for p in paths.into_iter().take(MAX_UNTRACKED_COUNT_FILES) {
         let Ok(full) = resolve_safe_path(ws, &p) else { continue };
-        let len = match std::fs::metadata(&full) {
-            Ok(md) if md.is_file() && md.len() <= MAX_UNTRACKED_COUNT_BYTES => md.len(),
+        let (len, mtime) = match std::fs::metadata(&full) {
+            Ok(md) if md.is_file() && md.len() <= MAX_UNTRACKED_COUNT_BYTES => (md.len(), md.modified().ok()),
             _ => continue,
         };
+        if let Some(&(l, t, n)) = seen.get(&full).filter(|(l, t, _)| *l == len && *t == mtime && mtime.is_some()) {
+            if let Some(n) = n {
+                m.insert(p, n);
+            }
+            live.insert(full, (l, t, n));
+            continue;
+        }
         if len > budget {
             continue; // too big for what is left; smaller files after it may still fit
         }
@@ -1264,12 +1279,19 @@ fn count_untracked_lines(ws: &Path, paths: Vec<String>) -> HashMap<String, usize
         // first block marks a binary file (not counted).
         let Ok(bytes) = std::fs::read(&full) else { continue };
         budget -= len.min(budget);
-        if bytes[..bytes.len().min(8192)].contains(&0) {
-            continue;
+        let n = if bytes[..bytes.len().min(8192)].contains(&0) {
+            None
+        } else {
+            let nl = bytes.iter().filter(|&&b| b == b'\n').count();
+            Some(nl + usize::from(bytes.last().is_some_and(|&b| b != b'\n')))
+        };
+        if let Some(n) = n {
+            m.insert(p, n);
         }
-        let nl = bytes.iter().filter(|&&b| b == b'\n').count();
-        m.insert(p, nl + usize::from(bytes.last().is_some_and(|&b| b != b'\n')));
+        live.insert(full, (len, mtime, n));
     }
+    // Keep only files still untracked, so the cache never outgrows one status listing.
+    *seen = live;
     m
 }
 
@@ -1563,6 +1585,11 @@ pub async fn get_diff(
     compute_diff(&ws, rel, staged).await.map(Json)
 }
 
+/// Takes ownership of valid UTF-8 without copying it (diff blobs can be large); lossy otherwise.
+fn utf8_owned(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 async fn compute_diff(
     ws: &Path,
     rel: String,
@@ -1591,12 +1618,12 @@ async fn compute_diff(
         }
         (
             if ok_orig {
-                String::from_utf8_lossy(&orig_bytes).to_string()
+                utf8_owned(orig_bytes)
             } else {
                 String::new()
             },
             if ok_mod {
-                String::from_utf8_lossy(&mod_bytes).to_string()
+                utf8_owned(mod_bytes)
             } else {
                 String::new()
             },
@@ -1638,12 +1665,12 @@ async fn compute_diff(
             });
         }
         let original_text = if orig_ok {
-            String::from_utf8_lossy(&orig_bytes).to_string()
+            utf8_owned(orig_bytes)
         } else {
             String::new()
         };
         let modified_text = wt_bytes
-            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .map(utf8_owned)
             .unwrap_or_default();
         (original_text, modified_text)
     };
@@ -2488,12 +2515,12 @@ pub async fn get_commit_diff(
         path: rel,
         staged: false,
         original: if ok_orig {
-            String::from_utf8_lossy(&orig_bytes).to_string()
+            utf8_owned(orig_bytes)
         } else {
             String::new()
         },
         modified: if ok_mod {
-            String::from_utf8_lossy(&mod_bytes).to_string()
+            utf8_owned(mod_bytes)
         } else {
             String::new()
         },
@@ -2577,14 +2604,14 @@ pub async fn compare_diff(
     }
 
     let modified_text = wt_bytes
-        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .map(utf8_owned)
         .unwrap_or_default();
 
     Ok(Json(GitDiffRes {
         path: rel,
         staged: false,
         original: if ok_orig {
-            String::from_utf8_lossy(&orig_bytes).to_string()
+            utf8_owned(orig_bytes)
         } else {
             String::new()
         },

@@ -718,7 +718,9 @@ fn drive(
                 ));
                 let mut all = SUSPENDED.lock().unwrap_or_else(|e| e.into_inner());
                 if all.len() >= 8 {
-                    all.remove(0);
+                    // Nobody can poll the oldest job any more: stop it instead of letting it run on.
+                    let (_, old) = all.remove(0);
+                    old.run.cap.cancel.store(true, Ordering::Relaxed);
                 }
                 all.push((id, Suspended { run, queue, custom_cmd, timeout_secs }));
                 return Ok(report);

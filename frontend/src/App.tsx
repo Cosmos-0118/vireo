@@ -516,9 +516,12 @@ export function App() {
 
   /** Our own writes (save, discard, revert) must not be announced as agent edits. */
   const markSelfWrite = useCallback((path: string | null) => {
-    const until = Date.now() + 1500;
+    const now = Date.now();
+    const until = now + 1500;
     if (path) {
-      selfWriteRef.current.paths.set(path, until);
+      const marks = selfWriteRef.current.paths;
+      for (const [p, t] of marks) if (t <= now) marks.delete(p);
+      marks.set(path, until);
       snapshotsRef.current.delete(path);
     } else {
       selfWriteRef.current.all = until;
@@ -1252,20 +1255,16 @@ export function App() {
         total: { adds: number; dels: number } | null;
       }> = [];
       const currents = new Map<string, string>();
-      for (const path of files) {
-        let cur: string;
-        try {
-          const f = await api.readFile(path);
-          if (f.binary || f.size > 1_500_000) {
-            snapshotsRef.current.delete(path);
-            continue;
-          }
-          cur = f.content;
-          currents.set(path, f.content);
-        } catch {
+      // Read the whole batch at once (it can be 24 files) instead of one round-trip after another.
+      const reads = await Promise.all(files.map((p) => api.readFile(p).catch(() => null)));
+      for (const [i, path] of files.entries()) {
+        const f = reads[i];
+        if (!f || f.binary || f.size > 1_500_000) {
           snapshotsRef.current.delete(path);
           continue;
         }
+        const cur = f.content;
+        currents.set(path, cur);
         const seededAt = seededRef.current.get(path);
         if (seededAt !== undefined && Date.now() - seededAt < 2500 && snapshotsRef.current.get(path) === cur) {
           // The up-front snapshot was read after this very write (it raced the watcher batch):
@@ -1495,6 +1494,9 @@ export function App() {
   // them diffs against the user's own work instead of git HEAD (see seededRef).
   useEffect(() => {
     if (!gitStatus?.is_repo) return;
+    // Files that went clean no longer need a seed: free their slot for files that turn dirty later.
+    const dirtyNow = new Set(gitStatus.files.map((f) => f.path.replace(/\\/g, '/')));
+    for (const p of seededRef.current.keys()) if (!dirtyNow.has(p)) seededRef.current.delete(p);
     const todo = gitStatus.files
       .map((f) => f.path.replace(/\\/g, '/'))
       .filter(

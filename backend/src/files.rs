@@ -153,6 +153,12 @@ pub async fn set_workspace(
             format!("Directory does not exist: {}", req.path),
         ));
     }
+    Ok(Json(switch_workspace(&state, target).await))
+}
+
+/// Makes `target` the workspace and drops everything tied to the old one. Shared by the path
+/// field and the native folder picker so neither leaves old agent processes running.
+async fn switch_workspace(state: &AppState, target: PathBuf) -> WorkspaceInfo {
     let canonical = std::fs::canonicalize(&target).unwrap_or(target);
     // Strip Windows extended path prefix \\?\ if present for cleaner display & git compatibility
     let cleaned_str = canonical
@@ -181,10 +187,10 @@ pub async fn set_workspace(
         .and_then(|s| s.to_str())
         .unwrap_or("workspace")
         .to_string();
-    Ok(Json(WorkspaceInfo {
+    WorkspaceInfo {
         path: cleaned_str,
         name,
-    }))
+    }
 }
 
 pub async fn pick_workspace(
@@ -201,36 +207,7 @@ pub async fn pick_workspace(
         return Ok(Json(None));
     };
 
-    let target = folder.path().to_path_buf();
-    let canonical = std::fs::canonicalize(&target).unwrap_or(target);
-    let cleaned_str = canonical
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
-    let cleaned_path = PathBuf::from(&cleaned_str);
-
-    {
-        let mut ws = state.workspace.write().await;
-        *ws = cleaned_path.clone();
-    }
-    crate::state::save_last_workspace(&cleaned_path);
-    state.checkpoints.write().await.clear();
-    state.git_cache.invalidate_volatile();
-    let _ = state.watcher_retarget_tx.send(cleaned_path.clone()).await;
-    let _ = state.events_tx.send(WorkspaceEvent::WorkspaceSwitched {
-        path: cleaned_str.clone(),
-    });
-    crate::git::prewarm_workspace(state.clone());
-
-    let name = cleaned_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("workspace")
-        .to_string();
-    Ok(Json(Some(WorkspaceInfo {
-        path: cleaned_str,
-        name,
-    })))
+    Ok(Json(Some(switch_workspace(&state, folder.path().to_path_buf()).await)))
 }
 
 pub async fn get_tree(

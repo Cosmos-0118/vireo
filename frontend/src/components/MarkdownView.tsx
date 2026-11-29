@@ -380,6 +380,43 @@ function buildComponents(variant: Variant, theme: LiteTheme, filePath?: string):
   };
 }
 
+/**
+ * Where a streaming message can be split so the part before it no longer changes: after the last
+ * blank line that is outside a code fence. 0 when there is none.
+ */
+function stableCut(text: string): number {
+  let cut = 0;
+  let inFence = false;
+  let pos = 0;
+  let prevBlank = false;
+  while (pos < text.length) {
+    const nl = text.indexOf('\n', pos);
+    const end = nl === -1 ? text.length : nl;
+    const line = text.slice(pos, end);
+    const blank = !line.trim();
+    // A paragraph (or fence) starting after a blank line: everything before it is settled.
+    // Indented lines continue a list item (or are indented code) and stay with what precedes them.
+    if (!inFence && prevBlank && !blank && !/^\s/.test(line)) cut = pos;
+    if (/^\s{0,3}(```|~~~)/.test(line)) inFence = !inFence;
+    prevBlank = blank && !inFence;
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return cut;
+}
+
+type MdBlockProps = { content: string; doc: boolean; components: Components };
+const MdBlock: React.FC<MdBlockProps> = React.memo(({ content, doc, components }) => (
+  <ReactMarkdown
+    remarkPlugins={doc ? DOC_REMARK : CHAT_REMARK}
+    rehypePlugins={doc ? DOC_REHYPE : NO_REHYPE}
+    components={components}
+  >
+    {content}
+  </ReactMarkdown>
+));
+MdBlock.displayName = 'MdBlock';
+
 export const MarkdownMessage: React.FC<{
   content: string;
   theme: LiteTheme;
@@ -387,21 +424,25 @@ export const MarkdownMessage: React.FC<{
   variant?: Variant;
   /** Workspace-relative path of the markdown file; resolves relative image links. */
   filePath?: string;
-}> = React.memo(({ content, theme, variant = 'chat', filePath }) => {
+  /**
+   * Text is still arriving. The settled part (up to the last paragraph break) renders as its own
+   * memoized block, so each new token re-parses only the paragraph being written instead of the
+   * whole reply. Both blocks share one root, so spacing is unchanged; the full text is parsed as
+   * one document again once streaming ends.
+   */
+  streaming?: boolean;
+}> = React.memo(({ content, theme, variant = 'chat', filePath, streaming }) => {
   const components = useMemo(() => buildComponents(variant, theme, filePath), [variant, theme, filePath]);
   const doc = variant === 'document';
+  const cut = streaming ? stableCut(content) : 0;
   return (
     <div
       data-md-root
       className={`${doc ? 'text-[14.5px] leading-[1.7]' : 'text-[13.5px] leading-[1.65]'} text-[var(--text-primary)] break-words`}
     >
-      <ReactMarkdown
-        remarkPlugins={doc ? DOC_REMARK : CHAT_REMARK}
-        rehypePlugins={doc ? DOC_REHYPE : NO_REHYPE}
-        components={components}
-      >
-        {content}
-      </ReactMarkdown>
+      {/* Keyed so the first block keeps its state (code highlighting) when the split ends. */}
+      <MdBlock key="a" content={cut > 0 ? content.slice(0, cut) : content} doc={doc} components={components} />
+      {cut > 0 && <MdBlock key="b" content={content.slice(cut)} doc={doc} components={components} />}
     </div>
   );
 });

@@ -153,13 +153,30 @@ interface QueuedSteer extends DraftPrompt {
   mode: SteerMode;
 }
 
+// Tool calls carry whole files (`write_file` content, edit/patch bodies) in their args, but the
+// timeline only ever shows short fields (path, command, query, todos). Long strings are clipped
+// when the call arrives, so neither the live list nor saved threads hold every written file.
+const MAX_ARG_CHARS = 2000;
+const MAX_LIVE_RESULT_CHARS = 8000;
+
+const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}\n… (truncated)` : s);
+
+function slimArgs(v: unknown, depth = 0): unknown {
+  if (typeof v === 'string') return clip(v, MAX_ARG_CHARS);
+  if (!v || typeof v !== 'object' || depth > 4) return v;
+  if (Array.isArray(v)) return v.map((x) => slimArgs(x, depth + 1));
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, slimArgs(x, depth + 1)]));
+}
+
 function slimMessages(ms: UiChatMessage[]): UiChatMessage[] {
   return ms.map((m) => ({
     ...m,
     streaming: false,
     tools: m.tools?.map((t) => ({
       ...t,
-      result: t.result && t.result.length > 2000 ? `${t.result.slice(0, 2000)}\n… (truncated)` : t.result,
+      // Threads saved before args were clipped on arrival still carry full ones.
+      args: slimArgs(t.args) as Record<string, unknown>,
+      result: t.result && clip(t.result, 2000),
     })),
   }));
 }
@@ -860,7 +877,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               else parts.push({ kind: 'tools', ids: [call.id] });
               return {
                 ...m,
-                tools: [...(m.tools || []), { id: call.id, name: call.name, args: call.args, startedAt: Date.now() }],
+                tools: [
+                  ...(m.tools || []),
+                  { id: call.id, name: call.name, args: slimArgs(call.args) as Record<string, unknown>, startedAt: Date.now() },
+                ],
                 parts,
                 firstOutputAt: m.firstOutputAt ?? Date.now(),
               };
@@ -875,7 +895,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   ? {
                       ...m,
                       tools: m.tools.map((t) =>
-                        t.id === res.id ? { ...t, result: res.result, endedAt: Date.now() } : t
+                        t.id === res.id ? { ...t, result: clip(res.result, MAX_LIVE_RESULT_CHARS), endedAt: Date.now() } : t
                       ),
                     }
                   : m
@@ -1116,6 +1136,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const removeThread = (id: string) => {
     setThreadStore((prev) => ({ ws: prev.ws, list: prev.list.filter((t) => t.id !== id) }));
     api.closeSession(id).catch(() => {});
+    delete threadRulesRef.current[id];
     if (id === threadId) {
       runSeqRef.current += 1;
       abortRef.current?.abort();
@@ -1477,7 +1498,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   )}
                   {parts.map((p, i) => {
                     if (p.kind === 'text') {
-                      return <MarkdownMessage key={`t${i}`} content={p.text} theme={theme} />;
+                      return (
+                        <MarkdownMessage
+                          key={`t${i}`}
+                          content={p.text}
+                          theme={theme}
+                          streaming={!!m.streaming && i === parts.length - 1}
+                        />
+                      );
                     }
                     const key = `${m.id}:${i}`;
                     const groupTools = p.ids.map((id) => byId.get(id)).filter((t): t is NonNullable<typeof t> => !!t);

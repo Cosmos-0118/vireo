@@ -10,6 +10,7 @@ import {
   RangeSetBuilder,
   StateEffect,
   StateField,
+  Transaction,
 } from '@codemirror/state';
 import {
   Decoration,
@@ -533,7 +534,9 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   /** On-disk content that arrived while the user had unsaved edits. */
   const [pendingExternal, setPendingExternal] = useState<string | null>(null);
   const [liveAt, setLiveAt] = useState(0);
-  const carryRef = useRef<{ path: string; doc: string; anchor: number } | null>(null);
+  // `doc` only when there are unsaved edits: a clean file reloads from `content`, so an unmounted
+  // editor doesn't keep a copy of the last file it showed.
+  const carryRef = useRef<{ path: string; doc: string | null; anchor: number } | null>(null);
   const contentRef = useRef(content);
   contentRef.current = content;
   const reviewHandlersRef = useRef<ReviewHandlers | null>(null);
@@ -643,7 +646,8 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     if (!containerRef.current || binary) return;
 
     // A theme change recreates the view; carry unsaved edits across instead of reloading from disk.
-    const carried = carryRef.current && carryRef.current.path === path ? carryRef.current : null;
+    const carriedRef = carryRef.current && carryRef.current.path === path ? carryRef.current : null;
+    const carried = carriedRef?.doc != null ? { ...carriedRef, doc: carriedRef.doc } : null;
     carryRef.current = null;
 
     const reviewField = makeReviewField(reviewHandlersRef);
@@ -699,7 +703,9 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     };
     const state = EditorState.create({
       doc: carried ? carried.doc : normalizeNewlines(contentRef.current),
-      selection: carried ? { anchor: Math.min(carried.anchor, carried.doc.length) } : undefined,
+      selection: carriedRef
+        ? { anchor: Math.min(carriedRef.anchor, (carried ? carried.doc : normalizeNewlines(contentRef.current)).length) }
+        : undefined,
       extensions: [
         flashField,
         reviewField,
@@ -799,7 +805,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       disposed = true;
       carryRef.current = {
         path,
-        doc: view.state.doc.toString(),
+        doc: dirtyRef.current ? view.state.doc.toString() : null,
         anchor: view.state.selection.main.anchor,
       };
       view.destroy();
@@ -828,7 +834,8 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       if (cur !== next) {
         view.dispatch({
           changes: { from: 0, to: view.state.doc.length, insert: next },
-          annotations: externalChange.of(true),
+          // Replacing the loading placeholder is not an edit: undo must not bring it back.
+          annotations: [externalChange.of(true), Transaction.addToHistory.of(false)],
         });
       }
       if (jumpToLine) jumpTo(view, jumpToLine, jumpToColumn, jumpToEndColumn);

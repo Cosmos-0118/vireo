@@ -20,8 +20,9 @@ use std::sync::{mpsc as std_mpsc, Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
-/// Output kept per session so a reconnecting client can rebuild its screen.
-const REPLAY_CAP: usize = 2 * 1024 * 1024;
+/// Output kept per session so a reconnecting client can rebuild its screen. 1 MiB is well past
+/// what the frontend's 1500–3000 line scrollback holds, even for ANSI-heavy agent TUIs.
+const REPLAY_CAP: usize = 1024 * 1024;
 /// Extra bytes kept beyond `REPLAY_CAP` before the ring is trimmed (amortizes the trim copy).
 const REPLAY_SLACK: usize = 256 * 1024;
 /// Largest single WebSocket output frame.
@@ -31,7 +32,7 @@ const ACK_WINDOW: u64 = 512 * 1024;
 /// The PTY reader pauses when the slowest attached client is this far behind.
 const FLOOD_LIMIT: u64 = 1536 * 1024;
 /// Most detached (no client attached) sessions kept alive at once.
-const MAX_DETACHED: usize = 8;
+const MAX_DETACHED: usize = 4;
 /// Sessions with no attached client for this long are killed.
 const DETACHED_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -1425,6 +1426,8 @@ pub fn prewarm_default_shell(workspace: PathBuf) {
     if workspace.as_os_str().is_empty() {
         return;
     }
+    // The shell starts detached: if no client ever attaches, the reaper must still end it.
+    ensure_reaper();
     std::thread::spawn(move || {
         let sid = format!("term::{}::shell-1::0::", workspace.to_string_lossy());
         let extra = SpawnExtra::default();

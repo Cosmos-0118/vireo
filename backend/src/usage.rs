@@ -9,11 +9,13 @@
 //! expired the bar falls back to log totals until Claude Code refreshes it on its next run.
 
 use axum::{extract::State, Json};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::state::AppState;
@@ -261,6 +263,7 @@ fn claude_dir_name(ws: &Path) -> String {
         .collect()
 }
 
+#[derive(Clone, Copy)]
 struct Msg {
     ts: u64,
     /// input + output + cache writes
@@ -271,6 +274,232 @@ struct Msg {
     input: u64,
     cache_read: u64,
 }
+
+// Session logs are append-only and grow to hundreds of MB, so each file is parsed once and later
+// polls read only its new tail. `offset` stops after the last complete line: a line still being
+// written is read whole next time.
+
+/// What one Claude transcript has contributed so far.
+#[derive(Default)]
+struct ClaudeFile {
+    offset: u64,
+    /// Messages with an id; streamed turns log the same id repeatedly and the last one wins.
+    by_id: HashMap<String, Msg>,
+    anon: Vec<Msg>,
+    /// Latest main-thread (ctx tokens, model).
+    last_ctx: Option<(u64, String)>,
+}
+
+/// What one Codex rollout has contributed so far.
+#[derive(Default)]
+struct CodexFile {
+    offset: u64,
+    /// Working directory from `session_meta` (compared at read time: the workspace can change).
+    cwd: Option<String>,
+    total: u64,
+    ctx: Option<(u64, u64)>,
+    limits: Option<(Option<RateWindow>, Option<RateWindow>)>,
+}
+
+type FileCache<T> = Mutex<Option<HashMap<PathBuf, T>>>;
+static CLAUDE_FILES: FileCache<ClaudeFile> = Mutex::new(None);
+static CODEX_FILES: FileCache<CodexFile> = Mutex::new(None);
+
+fn lock_files<T>(m: &'static FileCache<T>) -> MutexGuard<'static, Option<HashMap<PathBuf, T>>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Brings one cached file up to date: a file that shrank (rewritten) is parsed again from the
+/// start, an unchanged one is not opened.
+fn refresh<T: Default>(st: &mut T, offset: fn(&mut T) -> &mut u64, path: &Path, mut on_line: impl FnMut(&mut T, &[u8])) {
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return };
+    if len < *offset(st) {
+        *st = T::default();
+    }
+    if len == *offset(st) {
+        return;
+    }
+    let mut pos = *offset(st);
+    read_lines_from(path, &mut pos, |line| on_line(st, line));
+    *offset(st) = pos;
+}
+
+/// Feeds each complete line after `*pos` to `f`, advancing `pos` past it.
+fn read_lines_from(path: &Path, pos: &mut u64, mut f: impl FnMut(&[u8])) {
+    let Ok(file) = std::fs::File::open(path) else { return };
+    let mut r = BufReader::with_capacity(64 * 1024, file);
+    if r.seek(SeekFrom::Start(*pos)).is_err() {
+        return;
+    }
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(n) if n > 0 && buf.last() == Some(&b'\n') => {
+                *pos += n as u64;
+                f(&buf);
+            }
+            _ => break,
+        }
+        // Don't hold on to a buffer sized for one huge tool-output line.
+        if buf.capacity() > 1 << 20 {
+            buf = Vec::new();
+        }
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Drops cached files that fell out of the scan window.
+fn prune<T>(cache: &mut HashMap<PathBuf, T>, live: &HashSet<PathBuf>) {
+    cache.retain(|p, _| live.contains(p));
+}
+
+// Typed views of the few fields read: the parser skips everything else (message content, tool
+// output) without building it.
+#[derive(Deserialize)]
+struct ClaudeLine<'a> {
+    #[serde(borrow, default)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(rename = "isSidechain", default)]
+    is_sidechain: Option<bool>,
+    #[serde(borrow, default)]
+    message: Option<ClaudeMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessage<'a> {
+    #[serde(borrow, default)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default)]
+    usage: Option<ClaudeTokens>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeTokens {
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+}
+
+fn claude_line(st: &mut ClaudeFile, line: &[u8]) {
+    if !contains(line, b"\"usage\"") {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<ClaudeLine>(line) else { return };
+    let Some(msg) = v.message else { return };
+    let Some(u) = msg.usage else { return };
+    let model = msg.model.as_deref().unwrap_or("");
+    if model == "<synthetic>" {
+        return;
+    }
+    let n = |x: Option<u64>| x.unwrap_or(0);
+    let ts = v.timestamp.as_deref().and_then(parse_iso).unwrap_or(0);
+    let billed = n(u.input_tokens) + n(u.output_tokens) + n(u.cache_creation_input_tokens);
+    let ctx = n(u.input_tokens) + n(u.cache_read_input_tokens) + n(u.cache_creation_input_tokens);
+    let m = Msg { ts, billed, mine: false, input: ctx, cache_read: n(u.cache_read_input_tokens) };
+    match msg.id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => {
+            st.by_id.insert(id.to_string(), m);
+        }
+        None => st.anon.push(m),
+    }
+    if v.is_sidechain != Some(true) {
+        st.last_ctx = Some((ctx, model.to_string()));
+    }
+}
+
+#[derive(Deserialize)]
+struct CodexLine<'a> {
+    #[serde(borrow, default)]
+    payload: Option<CodexPayload<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CodexPayload<'a> {
+    #[serde(borrow, default)]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(default)]
+    info: Option<CodexInfo>,
+    #[serde(default)]
+    rate_limits: Option<CodexLimits>,
+}
+
+#[derive(Deserialize)]
+struct CodexInfo {
+    #[serde(default)]
+    total_token_usage: Option<CodexTotal>,
+    #[serde(default)]
+    last_token_usage: Option<CodexTotal>,
+    #[serde(default)]
+    model_context_window: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CodexTotal {
+    #[serde(default)]
+    total_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CodexLimits {
+    #[serde(default)]
+    primary: Option<CodexWindow>,
+    #[serde(default)]
+    secondary: Option<CodexWindow>,
+}
+
+#[derive(Deserialize)]
+struct CodexWindow {
+    #[serde(default)]
+    used_percent: Option<f64>,
+    #[serde(default)]
+    window_minutes: Option<u64>,
+    #[serde(default)]
+    resets_at: Option<u64>,
+}
+
+impl From<CodexWindow> for RateWindow {
+    fn from(w: CodexWindow) -> Self {
+        RateWindow {
+            used_percent: w.used_percent.unwrap_or(0.0),
+            window_minutes: w.window_minutes.unwrap_or(0),
+            resets_at: w.resets_at.unwrap_or(0),
+        }
+    }
+}
+
+fn codex_line(st: &mut CodexFile, line: &[u8]) {
+    if contains(line, b"\"session_meta\"") {
+        if let Ok(v) = serde_json::from_slice::<CodexLine>(line) {
+            st.cwd = v.payload.and_then(|p| p.cwd).map(Cow::into_owned);
+        }
+        return;
+    }
+    if !contains(line, b"\"token_count\"") {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<CodexLine>(line) else { return };
+    let Some(p) = v.payload else { return };
+    if let Some(info) = p.info {
+        st.total = info.total_token_usage.and_then(|t| t.total_tokens).unwrap_or(st.total);
+        if let Some(last) = info.last_token_usage.and_then(|t| t.total_tokens) {
+            st.ctx = Some((last, info.model_context_window.unwrap_or(0)));
+        }
+    }
+    if let Some(r) = p.rate_limits {
+        st.limits = Some((r.primary.map(Into::into), r.secondary.map(Into::into)));
+    }
+}
 fn claude_usage(root: &Path, ws: &Path, now: u64) -> Option<ClaudeUsage> {
     if !root.is_dir() {
         return None;
@@ -280,49 +509,29 @@ fn claude_usage(root: &Path, ws: &Path, now: u64) -> Option<ClaudeUsage> {
     let mut msgs: Vec<Msg> = Vec::new();
     let mut latest_ctx: Option<(u64, u64, String)> = None; // (mtime, ctx tokens, model)
     let Ok(projects) = std::fs::read_dir(root) else { return None };
+    let mut guard = lock_files(&CLAUDE_FILES);
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let mut live = HashSet::new();
     for proj in projects.flatten() {
         let is_mine = proj.file_name().to_string_lossy().to_lowercase() == mine;
         for (file, mtime) in recent_jsonl(&proj.path(), now, DAY_SECS) {
-            let Ok(text) = std::fs::read_to_string(&file) else { continue };
-            let mut by_id: HashMap<String, Msg> = HashMap::new();
-            let mut last_ctx: Option<(u64, String)> = None;
-            for line in text.lines() {
-                if !line.contains("\"usage\"") {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-                let Some(msg) = v.get("message") else { continue };
-                let Some(u) = msg.get("usage") else { continue };
-                let ts = v.get("timestamp").and_then(Value::as_str).and_then(parse_iso).unwrap_or(0);
-                let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-                let billed = n("input_tokens") + n("output_tokens") + n("cache_creation_input_tokens");
-                let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-                let m = Msg { ts, billed, mine: is_mine, input: ctx, cache_read: n("cache_read_input_tokens") };
-                let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                let model = msg.get("model").and_then(Value::as_str).unwrap_or("").to_string();
-                if model == "<synthetic>" {
-                    continue;
-                }
-                if id.is_empty() {
-                    msgs.push(m);
-                } else {
-                    // Streamed turns log the same message repeatedly: keep the last (final) usage.
-                    by_id.insert(id, m);
-                }
-                if v.get("isSidechain").and_then(Value::as_bool) != Some(true) {
-                    last_ctx = Some((ctx, model));
-                }
-            }
-            msgs.extend(by_id.into_values());
+            let st = cache.entry(file.clone()).or_default();
+            refresh(st, |s| &mut s.offset, &file, claude_line);
+            let tag = |m: &Msg| Msg { mine: is_mine, ..*m };
+            msgs.extend(st.by_id.values().map(tag));
+            msgs.extend(st.anon.iter().map(tag));
             if is_mine {
-                if let Some((ctx, model)) = last_ctx {
+                if let Some((ctx, model)) = &st.last_ctx {
                     if latest_ctx.as_ref().map_or(true, |(m, _, _)| mtime > *m) {
-                        latest_ctx = Some((mtime, ctx, model));
+                        latest_ctx = Some((mtime, *ctx, model.clone()));
                     }
                 }
             }
+            live.insert(file);
         }
     }
+    prune(cache, &live);
+    drop(guard);
     if msgs.is_empty() {
         return None;
     }
@@ -370,49 +579,16 @@ fn codex_usage(root: &Path, ws: &Path, now: u64) -> Option<CodexUsage> {
     let mut seen = false;
     let mut newest_limits = 0u64;
     let mut newest_ctx = 0u64;
+    let mut guard = lock_files(&CODEX_FILES);
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let mut live = HashSet::new();
     for (file, mtime) in recent_jsonl(root, now, DAY_SECS) {
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        let mut mine = false;
-        let mut total = 0u64;
-        let mut ctx: Option<(u64, u64)> = None;
-        let mut limits: Option<(Option<RateWindow>, Option<RateWindow>)> = None;
-        for line in text.lines() {
-            if line.contains("\"session_meta\"") {
-                if let Ok(v) = serde_json::from_str::<Value>(line) {
-                    mine = v
-                        .pointer("/payload/cwd")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| same_path(c, ws));
-                }
-                continue;
-            }
-            if !line.contains("\"token_count\"") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            let Some(p) = v.get("payload") else { continue };
-            if let Some(info) = p.get("info").filter(|i| i.is_object()) {
-                total = info.pointer("/total_token_usage/total_tokens").and_then(Value::as_u64).unwrap_or(total);
-                let window = info.get("model_context_window").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(last) = info.pointer("/last_token_usage/total_tokens").and_then(Value::as_u64) {
-                    ctx = Some((last, window));
-                }
-            }
-            if let Some(r) = p.get("rate_limits").filter(|r| r.is_object()) {
-                let win = |k: &str| {
-                    r.get(k).filter(|w| w.is_object()).map(|w| RateWindow {
-                        used_percent: w.get("used_percent").and_then(Value::as_f64).unwrap_or(0.0),
-                        window_minutes: w.get("window_minutes").and_then(Value::as_u64).unwrap_or(0),
-                        resets_at: w.get("resets_at").and_then(Value::as_u64).unwrap_or(0),
-                    })
-                };
-                limits = Some((win("primary"), win("secondary")));
-            }
-        }
-        if mine {
+        let st = cache.entry(file.clone()).or_default();
+        refresh(st, |s| &mut s.offset, &file, codex_line);
+        if st.cwd.as_deref().is_some_and(|c| same_path(c, ws)) {
             seen = true;
-            out.day_tokens += total;
-            if let Some((c, w)) = ctx {
+            out.day_tokens += st.total;
+            if let Some((c, w)) = st.ctx {
                 if mtime >= newest_ctx {
                     newest_ctx = mtime;
                     out.ctx_tokens = c;
@@ -421,15 +597,17 @@ fn codex_usage(root: &Path, ws: &Path, now: u64) -> Option<CodexUsage> {
             }
         }
         // Rate limits belong to the account, so any session's latest reading will do.
-        if let Some((p, s)) = limits {
+        if let Some((p, s)) = &st.limits {
             seen = true;
             if mtime >= newest_limits {
                 newest_limits = mtime;
-                out.primary = p.filter(|w| w.resets_at == 0 || w.resets_at > now);
-                out.secondary = s.filter(|w| w.resets_at == 0 || w.resets_at > now);
+                out.primary = p.clone().filter(|w| w.resets_at == 0 || w.resets_at > now);
+                out.secondary = s.clone().filter(|w| w.resets_at == 0 || w.resets_at > now);
             }
         }
+        live.insert(file);
     }
+    prune(cache, &live);
     seen.then_some(out)
 }
 
@@ -499,5 +677,44 @@ mod tests {
             claude_dir_name(Path::new(r"C:\Users\user\Documents\Developer\vireo")),
             "C--Users-user-Documents-Developer-vireo"
         );
+    }
+
+    #[test]
+    fn reads_only_appended_complete_lines() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("vireo-usage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let line = |id: &str, out: u64| {
+            format!(
+                r#"{{"timestamp":"2026-11-28T12:00:00Z","message":{{"id":"{id}","model":"m","content":[{{"text":"a \"usage\" mention"}}],"usage":{{"input_tokens":1,"output_tokens":{out}}}}}}}"#
+            )
+        };
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "{}", line("a", 1)).unwrap();
+        write!(f, "{}", &line("b", 5)[..20]).unwrap(); // still being written
+        f.flush().unwrap();
+
+        let mut st = ClaudeFile::default();
+        refresh(&mut st, |s| &mut s.offset, &path, claude_line);
+        assert_eq!(st.by_id.len(), 1);
+        assert_eq!(st.by_id["a"].billed, 2);
+
+        // Finish the partial line and stream an update of message "a".
+        writeln!(f, "{}", &line("b", 5)[20..]).unwrap();
+        writeln!(f, "{}", line("a", 9)).unwrap();
+        f.flush().unwrap();
+        refresh(&mut st, |s| &mut s.offset, &path, claude_line);
+        assert_eq!(st.by_id.len(), 2);
+        assert_eq!(st.by_id["a"].billed, 10);
+        assert_eq!(st.by_id["b"].billed, 6);
+        assert_eq!(st.offset, std::fs::metadata(&path).unwrap().len());
+
+        // Rewritten shorter: parsed again from scratch.
+        drop(f);
+        std::fs::write(&path, format!("{}\n", line("c", 1))).unwrap();
+        refresh(&mut st, |s| &mut s.offset, &path, claude_line);
+        assert_eq!(st.by_id.keys().collect::<Vec<_>>(), vec!["c"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

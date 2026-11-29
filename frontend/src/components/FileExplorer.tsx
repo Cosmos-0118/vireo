@@ -121,6 +121,12 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   const scrollRef = useRef<HTMLDivElement>(null);
   const childrenRef = useRef(children);
   childrenRef.current = children;
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const rootTreeRef = useRef(rootTree);
+  rootTreeRef.current = rootTree;
+  /** Loaded folders skipped by a refresh (hidden under a collapsed one): refetched on next open. */
+  const staleRef = useRef<Set<string>>(new Set());
 
   const dirList = useCallback(async (path: string): Promise<TreeEntry[]> => {
     try {
@@ -136,7 +142,9 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
       const loaded: Record<string, TreeEntry[]> = {};
       let cur = path;
       for (let i = 0; i < 12; i++) {
-        const list = childrenRef.current[cur] ?? (await dirList(cur));
+        const cached = staleRef.current.has(cur) ? undefined : childrenRef.current[cur];
+        staleRef.current.delete(cur);
+        const list = cached ?? (await dirList(cur));
         loaded[cur] = list;
         if (list.length === 1 && list[0].is_dir) cur = list[0].path;
         else break;
@@ -149,23 +157,45 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   // Reset on workspace / branch change.
   useEffect(() => {
     setChildren({});
+    staleRef.current.clear();
     setExpanded(new Set());
     dirList('').then(setRootTree);
   }, [workspacePath, gitStatus?.branch, dirList]);
 
-  // Live-refresh the root and every loaded folder when the filesystem changes.
+  // Live-refresh the root and the loaded folders that can be on screen when the filesystem
+  // changes. Folders under a collapsed one are only marked stale: refetching every folder ever
+  // opened on each change made one save cost dozens of requests late in a session.
   const refreshAll = useCallback(async () => {
-    const paths = Object.keys(childrenRef.current);
+    // The folders the tree shows (same walk as `rows`): open folders and their compacted chains.
+    const ch = childrenRef.current;
+    const paths: string[] = [];
+    const walk = (entries: TreeEntry[] | undefined) => {
+      for (const e of entries ?? []) {
+        if (!e.is_dir || !expandedRef.current.has(e.path)) continue;
+        let tail = e.path;
+        for (let i = 0; i < 12 && ch[tail]; i++) {
+          paths.push(tail);
+          const kids = ch[tail];
+          if (kids.length === 1 && kids[0].is_dir) tail = kids[0].path;
+          else break;
+        }
+        walk(ch[tail]);
+      }
+    };
+    walk(rootTreeRef.current);
+    const shown = new Set(paths);
+    for (const k of Object.keys(ch)) if (!shown.has(k)) staleRef.current.add(k);
     const [root, ...fetched] = await Promise.all([
       dirList(''),
       ...paths.map((p) => api.getTree(p).catch(() => null)),
     ]);
     setRootTree(root);
-    setChildren(() => {
-      const next: Record<string, TreeEntry[]> = {};
+    setChildren((prev) => {
+      const next = { ...prev };
       paths.forEach((p, i) => {
         const list = fetched[i];
         if (list) next[p] = list;
+        else delete next[p];
       });
       return next;
     });
@@ -291,7 +321,9 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
       for (let i = 1; i < parts.length; i++) dirs.push(parts.slice(0, i).join('/'));
       const loaded: Record<string, TreeEntry[]> = {};
       for (const d of dirs) {
-        loaded[d] = childrenRef.current[d] ?? (await dirList(d));
+        const cached = staleRef.current.has(d) ? undefined : childrenRef.current[d];
+        staleRef.current.delete(d);
+        loaded[d] = cached ?? (await dirList(d));
       }
       setChildren((prev) => ({ ...prev, ...loaded }));
       setExpanded((prev) => {

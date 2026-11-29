@@ -461,38 +461,70 @@ async fn exec_tool(
             if cmd.trim().is_empty() {
                 return "Empty command".to_string();
             }
-            let fut = if cfg!(windows) {
-                background_command("powershell.exe")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
-                    .env("PATH", crate::pty::augmented_path_env())
-                    .current_dir(ws)
-                    .output()
+            let mut command = if cfg!(windows) {
+                let mut c = background_command("powershell.exe");
+                c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd]);
+                c
             } else {
-                background_command("sh")
-                    .args(["-lc", cmd])
-                    .env("PATH", crate::pty::augmented_path_env())
-                    .current_dir(ws)
-                    .output()
+                let mut c = background_command("sh");
+                c.args(["-lc", cmd]);
+                c
             };
-            match tokio::time::timeout(Duration::from_secs(30), fut).await {
-                Ok(Ok(o)) => {
+            command
+                .env("PATH", crate::pty::augmented_path_env())
+                .current_dir(ws)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                // A timed-out command is dropped with the future below: end it too.
+                .kill_on_drop(true);
+            let mut child = match command.spawn() {
+                Ok(c) => c,
+                Err(e) => return format!("Failed to run command: {}", e),
+            };
+            let (out, err) = (child.stdout.take(), child.stderr.take());
+            let run = async move {
+                // Keep only what the reply can show; a chatty command must not buffer unbounded.
+                let (o, e, st) = tokio::join!(read_capped(out, CMD_OUTPUT_CAP), read_capped(err, CMD_OUTPUT_CAP), child.wait());
+                (o, e, st)
+            };
+            match tokio::time::timeout(Duration::from_secs(30), run).await {
+                Ok((stdout, stderr, Ok(status))) => {
                     state.notify_fs_changed(vec!["cmd".to_string()]);
-                    let stdout = String::from_utf8_lossy(&o.stdout);
-                    let stderr = String::from_utf8_lossy(&o.stderr);
                     let combined = format!(
                         "exit={}\n{}\n{}",
-                        o.status.code().unwrap_or(-1),
-                        stdout,
-                        stderr
+                        status.code().unwrap_or(-1),
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr)
                     );
                     combined.chars().take(12_000).collect()
                 }
-                Ok(Err(e)) => format!("Failed to run command: {}", e),
+                Ok((_, _, Err(e))) => format!("Failed to run command: {}", e),
                 Err(_) => "Command timed out after 30s".to_string(),
             }
         }
         other => format!("Unknown tool: {}", other),
     }
+}
+
+/// Bytes of each output stream `run_command` keeps (the reply shows at most 12,000 chars).
+const CMD_OUTPUT_CAP: usize = 48 * 1024;
+
+/// Reads a child pipe to the end, keeping the first `cap` bytes and discarding the rest (still
+/// draining it, so the child never blocks on a full pipe).
+async fn read_capped(pipe: Option<impl tokio::io::AsyncRead + Unpin>, cap: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let Some(mut pipe) = pipe else { return out };
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = pipe.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        let room = cap.saturating_sub(out.len());
+        out.extend_from_slice(&buf[..n.min(room)]);
+    }
+    out
 }
 
 #[derive(Debug, Deserialize)]

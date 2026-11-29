@@ -144,6 +144,8 @@ fn pump<R: Read + Send + 'static>(mut r: R, buf: Arc<Mutex<Vec<u8>>>) -> std::th
 pub(crate) struct Capture {
     pub out: Arc<Mutex<Vec<u8>>>,
     pub err: Arc<Mutex<Vec<u8>>>,
+    /// Set to end the child early (its result is no longer wanted).
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Capture {
@@ -191,7 +193,7 @@ pub(crate) fn run_capture_into(mut cmd: Command, timeout: Duration, cap: Capture
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let (out_buf, err_buf) = (cap.out, cap.err);
+    let (out_buf, err_buf, cancel) = (cap.out, cap.err, cap.cancel);
     let t1 = child.stdout.take().map(|s| pump(s, out_buf.clone()));
     let t2 = child.stderr.take().map(|s| pump(s, err_buf.clone()));
     let mut timed_out = false;
@@ -200,7 +202,7 @@ pub(crate) fn run_capture_into(mut cmd: Command, timeout: Duration, cap: Capture
         match child.try_wait() {
             Ok(Some(st)) => break st.code().unwrap_or(-1),
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                if start.elapsed() >= timeout || cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     timed_out = true;
                     kill_tree(&mut child);
                     break -1;

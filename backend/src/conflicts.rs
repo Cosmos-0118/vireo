@@ -283,11 +283,17 @@ pub async fn list_conflicts(State(state): State<AppState>) -> Result<Json<Confli
     let (map, context) = tokio::join!(unmerged(&ws), conflict_context(&ws));
     let mut files = Vec::new();
     for (path, stages) in map? {
-        let bytes = match resolve_safe_path(&ws, &path) {
-            Ok(full) => tokio::fs::read(full).await.ok(),
-            Err(_) => None,
+        let full = resolve_safe_path(&ws, &path).ok();
+        // Too big to show inline is treated as binary, as in `get_conflict`: no need to read it.
+        let too_big = match &full {
+            Some(f) => tokio::fs::metadata(f).await.is_ok_and(|m| m.len() > MAX_INLINE_BYTES as u64),
+            None => false,
         };
-        let binary = bytes.as_deref().map(is_binary_bytes).unwrap_or(false);
+        let bytes = match full {
+            Some(full) if !too_big => tokio::fs::read(full).await.ok(),
+            _ => None,
+        };
+        let binary = too_big || bytes.as_deref().map(is_binary_bytes).unwrap_or(false);
         let markers = match &bytes {
             Some(b) if !binary => count_markers(&String::from_utf8_lossy(b)),
             _ => 0,

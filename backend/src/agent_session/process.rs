@@ -38,6 +38,9 @@ pub fn spawn(exe: &Path, args: &[String], ws: &Path, remove_env: &[&str]) -> std
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Own process group, so `kill_tree` can end the CLI together with what it spawned.
+    #[cfg(unix)]
+    command.process_group(0);
     for k in remove_env {
         command.env_remove(k);
     }
@@ -80,7 +83,12 @@ pub async fn kill_tree(pid: Option<u32>) {
 }
 
 #[cfg(not(windows))]
-pub async fn kill_tree(_pid: Option<u32>) {}
+pub async fn kill_tree(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // `spawn` made the CLI a process-group leader: signal the whole group.
+        let _ = background_command("kill").args(["-KILL", "--", &format!("-{pid}")]).status().await;
+    }
+}
 
 /// Error text for a CLI that failed to start or stopped early, with its stderr if any.
 pub fn failure_text(label: &str, code: Option<i32>, stderr: &Arc<Mutex<String>>) -> String {

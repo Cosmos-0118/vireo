@@ -17,6 +17,9 @@ use tokio::sync::Mutex;
 /// Sessions untouched this long are shut down; the thread resumes on its next message.
 const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// Each live session is a CLI process plus its own `vx mcp` server. Past this many, the least
+/// recently used idle one is shut down; its thread resumes the conversation on its next message.
+const MAX_LIVE: usize = 3;
 
 pub enum Session {
     Claude(ClaudeSession),
@@ -192,6 +195,7 @@ impl SessionManager {
         ) {
             old.session.shutdown();
         }
+        evict_idle(&mut map, thread_id);
         Ok(Acquired { session, needs_history: !resumed, resumed })
     }
 
@@ -264,5 +268,20 @@ async fn start(
         CliKind::Claude => ClaudeSession::start(exe, ws, model, mode, resume, rules).await.map(Session::Claude),
         CliKind::Codex => CodexSession::start(exe, ws, model, mode, resume, rules).await.map(Session::Codex),
         CliKind::Copilot => AcpSession::start(kind, exe, ws, model, resume, rules).await.map(Session::Acp),
+    }
+}
+/// Shuts down least-recently-used sessions beyond [`MAX_LIVE`]. A session in the middle of a
+/// turn is still referenced by that turn's handler, so only unshared ones are considered idle.
+fn evict_idle(map: &mut HashMap<String, Entry>, keep: &str) {
+    while map.len() > MAX_LIVE {
+        let victim = map
+            .iter()
+            .filter(|(id, e)| id.as_str() != keep && Arc::strong_count(&e.session) == 1)
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(id, _)| id.clone());
+        let Some(id) = victim else { break };
+        if let Some(e) = map.remove(&id) {
+            e.session.shutdown();
+        }
     }
 }
