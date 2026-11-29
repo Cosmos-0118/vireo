@@ -91,6 +91,42 @@ export function killPtySession(sid: string): void {
   );
 }
 
+/**
+ * Holds a backend PTY session for a tab whose emulator was freed (parked): the backend keeps the
+ * shell alive as attached but streams nothing. `onExit` fires if the shell ends meanwhile (or is
+ * already gone). Showing the tab again re-attaches normally and the screen is replayed.
+ */
+export function useParkedPty(sessionKey: string, onExit: () => void) {
+  const exitRef = useRef(onExit);
+  exitRef.current = onExit;
+  useEffect(() => {
+    let disposed = false;
+    let attempt = 0;
+    let timer = 0;
+    let sock: WebSocket | null = null;
+    const connect = () => {
+      const s = new WebSocket(wsUrl(`/ws/pty?${new URLSearchParams({ sid: sessionKey, parked: 'true' })}`));
+      sock = s;
+      s.onopen = () => {
+        attempt = 0;
+      };
+      s.onclose = (ev) => {
+        if (disposed || sock !== s) return;
+        if (ev.code === 1000) return exitRef.current();
+        if (attempt >= MAX_RECONNECTS) return;
+        attempt += 1;
+        timer = window.setTimeout(connect, Math.min(4000, 300 * 2 ** attempt));
+      };
+    };
+    connect();
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      sock?.close();
+    };
+  }, [sessionKey]);
+}
+
 export interface PtyTerminalOptions {
   /**
    * Stable id of the backend shell. The same id re-attaches to the running shell (page reload,

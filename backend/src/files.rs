@@ -1270,7 +1270,7 @@ mod bench {
     #[ignore]
     fn bench_utf16_ranges() {
         // Minified-JS-like line: 200 KB with a match every 8 bytes, some multi-byte chars.
-        let line: String = (0..25_000).map(|i| if i % 50 == 0 { "é=ab;" } else { "a=b;;" }).collect::<String>().repeat(1);
+        let line: String = (0..25_000).map(|i| if i % 50 == 0 { "é=ab;" } else { "a=b;;" }).collect::<String>().clone();
         let subs: Vec<(usize, usize)> = (0..line.len() / 8).map(|i| (i * 8, i * 8 + 2)).filter(|(_, e)| line.is_char_boundary(*e) && line.is_char_boundary(*e - 2)).collect();
         let mut best = f64::MAX;
         for _ in 0..3 {

@@ -361,7 +361,7 @@ fn find_vcvars64() -> Option<PathBuf> {
     let rel = ["VC", "Auxiliary", "Build", "vcvars64.bat"];
     let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
         .iter()
-        .filter_map(|k| std::env::var_os(k))
+        .filter_map(std::env::var_os)
         .map(|p| PathBuf::from(p).join("Microsoft Visual Studio"))
         .filter(|p| p.is_dir())
         .collect();
@@ -379,7 +379,7 @@ fn find_vcvars64() -> Option<PathBuf> {
             }
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
     found.into_iter().next().map(|(_, p)| p)
 }
 
@@ -404,7 +404,7 @@ fn msvc_env() -> Option<&'static Vec<(String, String)>> {
             .lines()
             .filter_map(|l| l.split_once('='))
             .filter(|(k, _)| !k.is_empty() && !k.starts_with('='))
-            .filter(|(k, v)| std::env::var_os(k).map_or(true, |cur| cur.to_string_lossy() != *v))
+            .filter(|(k, v)| std::env::var_os(k).is_none_or(|cur| cur.to_string_lossy() != *v))
             .map(|(k, v)| (k.to_string(), v.trim_end().to_string()))
             .collect();
         (!vars.is_empty()).then_some(vars)

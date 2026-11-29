@@ -188,11 +188,10 @@ fn run_op_inner(ws: &Path, op: &str, a: &Value) -> Result<String, String> {
                 return patch_edit(ws, s(a, "path").unwrap_or(""), p, cwd.as_deref());
             }
             // `old_text` beside a `symbol` / `start` range only scopes where it is searched.
-            if s(a, "start").is_some_and(|x| parse_edge(x).is_none()) || s(a, "symbol").is_some() {
-                if ["old_string", "oldString", "old_text", "old"].iter().any(|k| s(a, k).is_some()) {
+            if (s(a, "start").is_some_and(|x| parse_edge(x).is_none()) || s(a, "symbol").is_some())
+                && ["old_string", "oldString", "old_text", "old"].iter().any(|k| s(a, k).is_some()) {
                     return edit_batch(ws, need("path")?, std::slice::from_ref(a), cwd.as_deref());
                 }
-            }
             // A symbol name instead of anchors: edit the whole symbol.
             if let (None, Some(sym)) = (s(a, "start"), s(a, "symbol")) {
                 let mode = match s(a, "op").unwrap_or("replace") {
@@ -349,7 +348,7 @@ fn with_aliases(op: &str, a: &Value) -> Value {
     };
     let mut out = obj.clone();
     for (canon, alts) in table {
-        if out.get(*canon).map_or(true, Value::is_null) {
+        if out.get(*canon).is_none_or(Value::is_null) {
             if let Some(v) = alts.iter().find_map(|k| obj.get(*k).filter(|v| !v.is_null())) {
                 out.insert((*canon).to_string(), v.clone());
             }

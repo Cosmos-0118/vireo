@@ -15,6 +15,8 @@ use super::util::{ignored_dir, rel_of};
 
 /// Files larger than this are skipped (minified bundles, generated code).
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// One file's result: (relative path, matches as (line, text), edits written).
+type FileHits = (String, Vec<(usize, String)>, usize);
 
 #[derive(Clone, Copy)]
 struct SgLang(Lang);
@@ -152,7 +154,7 @@ pub(crate) fn run(
     }
 
     let files = collect_files(target, &compiled.iter().map(|c| c.0).collect::<Vec<_>>());
-    let results: Mutex<Vec<(String, Vec<(usize, String)>, usize)>> = Mutex::new(Vec::new());
+    let results: Mutex<Vec<FileHits>> = Mutex::new(Vec::new());
     let write_err: Mutex<Option<String>> = Mutex::new(None);
     // (path, original text) of every file already rewritten, so a later failure can undo them.
     let written: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());

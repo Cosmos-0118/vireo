@@ -227,8 +227,8 @@ pub(crate) fn closest_hint(doc: &Doc, old: &[String]) -> String {
         }
     }
     let mut run = 0i32;
-    for i in 0..n {
-        run += diff[i];
+    for (i, &d) in diff[..n].iter().enumerate() {
+        run += d;
         let score = run as usize;
         if score > best_score {
             best_score = score;
@@ -433,7 +433,7 @@ fn plan_update(
                     let pat = vec![c.clone()];
                     match seek_lines(&doc.lines, &pat, hunk_cursor, false) {
                         Ok(Some((idx, _, _))) => {
-                            hunk_cursor = if old.first().map_or(false, |o| o.trim() == c.trim()) {
+                            hunk_cursor = if old.first().is_some_and(|o| o.trim() == c.trim()) {
                                 idx
                             } else {
                                 idx + 1
@@ -470,7 +470,7 @@ fn plan_update(
                 let mut pat_len = old.len();
                 let mut found = seek_lines(&doc.lines, &old[..pat_len], hunk_cursor, *eof);
                 let mut dropped_trailing_blank = false;
-                if matches!(found, Ok(None)) && old.last().map_or(false, |l| l.trim().is_empty()) && pat_len > 1 {
+                if matches!(found, Ok(None)) && old.last().is_some_and(|l| l.trim().is_empty()) && pat_len > 1 {
                     pat_len -= 1;
                     dropped_trailing_blank = true;
                     found = seek_lines(&doc.lines, &old[..pat_len], hunk_cursor, *eof);

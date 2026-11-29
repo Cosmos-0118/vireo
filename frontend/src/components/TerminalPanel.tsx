@@ -23,6 +23,7 @@ import type { CliToolStatus } from '../types';
 import {
   killPtySession,
   readTerminalTail,
+  useParkedPty,
   usePtyTerminal,
   useTerminalEngine,
 } from './usePtyTerminal';
@@ -109,7 +110,61 @@ interface SingleTerminalProps {
   onExit: (sid: string) => void;
 }
 
-const SingleTerminal: React.FC<SingleTerminalProps> = ({
+/** A plain shell tab not shown for this long frees its emulator (see `SingleTerminal`). */
+const PARK_AFTER_MS = 5 * 60_000;
+
+/**
+ * A tab's terminal. Plain shell tabs that stay out of view for `PARK_AFTER_MS` drop their
+ * emulator (scrollback buffers, renderer, DOM) and only hold the backend session; showing the
+ * tab again re-attaches and the backend replays the screen. Agent and task tabs are never
+ * parked: their process can end on its own, and its final output must stay readable.
+ */
+const SingleTerminal: React.FC<SingleTerminalProps> = (props) => {
+  const { tab, active, visible, theme, workspaceKey, onExit } = props;
+  const shown = active && visible;
+  const canPark = (tab.kind ?? 'shell') === 'shell' && !tab.cmd && !tab.taskId;
+  const [parked, setParked] = useState(false);
+  const [goneWhileParked, setGoneWhileParked] = useState(false);
+  useEffect(() => {
+    if (shown || !canPark) {
+      setParked(false);
+      return;
+    }
+    const t = window.setTimeout(() => setParked(true), PARK_AFTER_MS);
+    return () => window.clearTimeout(t);
+  }, [shown, canPark]);
+
+  const sid = ptySid(workspaceKey, tab);
+  if (goneWhileParked) {
+    return (
+      <div
+        className="h-full w-full box-border font-mono text-[12px] text-[var(--text-dim)]"
+        style={{ display: active ? 'block' : 'none', background: theme.terminal.background, padding: '6px 0 4px 12px' }}
+      >
+        [Process exited]
+      </div>
+    );
+  }
+  if (parked && !shown) {
+    return (
+      <ParkedTerminal
+        sid={sid}
+        onExit={() => {
+          setGoneWhileParked(true);
+          onExit(sid);
+        }}
+      />
+    );
+  }
+  return <LiveTerminal {...props} />;
+};
+
+const ParkedTerminal: React.FC<{ sid: string; onExit: () => void }> = ({ sid, onExit }) => {
+  useParkedPty(sid, onExit);
+  return null;
+};
+
+const LiveTerminal: React.FC<SingleTerminalProps> = ({
   tab,
   active,
   visible,

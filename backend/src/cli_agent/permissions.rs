@@ -102,7 +102,7 @@ pub fn rule_allows(rule: &str, tool: &str, input: &Value) -> bool {
         let p = norm_path(p);
         return !dir.is_empty()
             && !p.split('/').any(|c| c == "..")
-            && p.strip_prefix(dir).map_or(false, |r| r.starts_with('/'));
+            && p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
     }
     false
 }

@@ -62,6 +62,7 @@ import {
   type ContextMenuItem,
 } from './CommitContextMenu';
 import { CommitGraphSvg, GraphRails, graphWidth } from './CommitGraphSvg';
+import { useElementHeight, useRowWindow } from './useRowWindow';
 import { clearCommitDetailCache, useCommitHover } from './CommitHoverCard';
 import { BranchBar } from './BranchBar';
 import { isPushRejected, pullThenPush } from '../utils/gitSync';
@@ -509,6 +510,19 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
   }, [commits, graphLayout.upstreamHash, gitStatus?.branch]);
 
   const graphScrollRef = useRef<HTMLDivElement>(null);
+  // Only the rows in view are rendered: long sessions page in thousands of commits, each with its
+  // own graph SVG. The one expanded commit's inline block is measured so offsets stay exact.
+  const [expandedBlockRef, expandedBlockH] = useElementHeight<HTMLDivElement>();
+  const expandedIdx = expandedCommitHash
+    ? graphLayout.rows.findIndex((r) => r.commit?.hash === expandedCommitHash)
+    : -1;
+  const graphWin = useRowWindow({
+    scrollRef: graphScrollRef,
+    count: graphLayout.rows.length,
+    rowH: GRAPH_ROW_H,
+    offsetTop: 2, // py-0.5
+    extra: expandedIdx >= 0 ? { index: expandedIdx, height: expandedBlockH } : null,
+  });
   const onGraphScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
     if (hasMore && !graphLoading && el.scrollTop + el.clientHeight > el.scrollHeight - 160) {
@@ -517,10 +531,8 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
   };
   const revealHead = () => {
     const head = graphLayout.headHash;
-    const el = head
-      ? graphScrollRef.current?.querySelector<HTMLElement>(`[data-hash="${head}"]`)
-      : null;
-    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    const idx = head ? graphLayout.rows.findIndex((r) => r.commit?.hash === head) : -1;
+    if (idx >= 0) graphWin.scrollToIndex(idx, 'center', 'smooth');
     else onToast('HEAD is not in the loaded history', true);
   };
 
@@ -1881,7 +1893,8 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
                     onScroll={onGraphScroll}
                     className="@container flex-1 overflow-y-auto py-0.5"
                   >
-                    {graphLayout.rows.map((row) => {
+                    <div style={{ height: graphWin.padTop }} />
+                    {graphLayout.rows.slice(graphWin.start, graphWin.end).map((row) => {
                       const c = row.commit;
 
                       if (row.kind === 'working-tree') {
@@ -2003,6 +2016,7 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
                           {/* Inline expanded commit: rails continue down the left edge */}
                           {isExpanded && (
                             <div
+                              ref={expandedBlockRef}
                               className="relative bg-[var(--bg-hover)]/25"
                               style={{
                                 paddingLeft: graphWidth(
@@ -2149,6 +2163,7 @@ export const SourceControlPane: React.FC<SourceControlPaneProps> = ({
                         </div>
                       );
                     })}
+                    <div style={{ height: graphWin.padBottom }} />
 
                     {commits.length === 0 && !graphLoading && (
                       <EmptyState

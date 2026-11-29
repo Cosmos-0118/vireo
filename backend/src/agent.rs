@@ -319,7 +319,7 @@ async fn exec_tool(
 ) -> String {
     let is_mutation = matches!(name, "write_file" | "edit_file" | "run_command" | "symbol_edit" | "apply_patch")
         || (name == "replace_text" && !args["dry_run"].as_bool().unwrap_or(false))
-        || (name == "ast" && args.get("rewrite").and_then(|v| v.as_str()).map_or(false, |r| !r.is_empty()));
+        || (name == "ast" && args.get("rewrite").and_then(|v| v.as_str()).is_some_and(|r| !r.is_empty()));
     if is_mutation {
         // Silent pre-turn snapshot; the checkpoint is only shown at the end if files changed.
         turn.begin(state).await;

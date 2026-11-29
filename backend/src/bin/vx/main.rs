@@ -22,7 +22,7 @@ fn fail(msg: &str) -> ! {
 fn decode_input(bytes: &[u8]) -> String {
     let utf16 = |b: &[u8], le: bool| -> String {
         let units: Vec<u16> = b
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
             .collect();
         String::from_utf16_lossy(&units)
@@ -32,7 +32,7 @@ fn decode_input(bytes: &[u8]) -> String {
     } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         utf16(rest, false)
     } else if bytes.len() >= 4
-        && bytes.len() % 2 == 0
+        && bytes.len().is_multiple_of(2)
         && {
             let odd_nuls = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
             let even_nuls = bytes.iter().step_by(2).filter(|b| **b == 0).count();

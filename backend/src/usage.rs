@@ -522,7 +522,7 @@ fn claude_usage(root: &Path, ws: &Path, now: u64) -> Option<ClaudeUsage> {
             msgs.extend(st.anon.iter().map(tag));
             if is_mine {
                 if let Some((ctx, model)) = &st.last_ctx {
-                    if latest_ctx.as_ref().map_or(true, |(m, _, _)| mtime > *m) {
+                    if latest_ctx.as_ref().is_none_or(|(m, _, _)| mtime > *m) {
                         latest_ctx = Some((mtime, *ctx, model.clone()));
                     }
                 }

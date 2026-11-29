@@ -213,6 +213,8 @@ export interface GitDiffRes {
   modified: string;
   patch: string;
   binary: boolean;
+  /** A side is too big to diff in the viewer; `original` / `modified` are empty. */
+  too_large?: boolean;
 }
 
 export interface GitRef {

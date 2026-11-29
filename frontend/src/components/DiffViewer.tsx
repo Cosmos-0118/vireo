@@ -115,6 +115,53 @@ const MIN_FOLD_LINES = 4;
 /** Changes whose unchanged gap is below this stay in one visual cluster (no fold between them). */
 const CLUSTER_GAP = 2 * CONTEXT_LINES + MIN_FOLD_LINES;
 const EXPAND_STEP = 12;
+/** Side-by-side rows for a line diff, with change clusters assigned. */
+function buildSplitRows(changes: ReturnType<typeof diffLines>): { split: SplitRow[]; splitChanged: boolean[] } {
+  const split: SplitRow[] = [];
+  let oldNo = 1;
+  let newNo = 1;
+  let i = 0;
+  while (i < changes.length) {
+    const part = changes[i];
+    if (!part.added && !part.removed) {
+      for (const text of splitLinesPreserve(part.value)) {
+        split.push({
+          left: { line: oldNo++, text, type: 'context' },
+          right: { line: newNo++, text, type: 'context' },
+          cluster: -1,
+        });
+      }
+      i++;
+    } else if (part.removed) {
+      const remLines = splitLinesPreserve(part.value);
+      const hasPair = i + 1 < changes.length && changes[i + 1].added;
+      const addLines = hasPair ? splitLinesPreserve(changes[i + 1].value) : [];
+      const maxLen = Math.max(remLines.length, addLines.length);
+      for (let k = 0; k < maxLen; k++) {
+        const hasL = k < remLines.length;
+        const hasR = k < addLines.length;
+        split.push({
+          left: hasL ? { line: oldNo + k, text: remLines[k], type: 'remove' } : { line: null, text: '', type: 'empty' },
+          right: hasR ? { line: newNo + k, text: addLines[k], type: 'add' } : { line: null, text: '', type: 'empty' },
+          pairHighlight: hasL && hasR,
+          cluster: -1,
+        });
+      }
+      oldNo += remLines.length;
+      newNo += addLines.length;
+      i += hasPair ? 2 : 1;
+    } else {
+      for (const text of splitLinesPreserve(part.value)) {
+        split.push({ left: { line: null, text: '', type: 'empty' }, right: { line: newNo++, text, type: 'add' }, cluster: -1 });
+      }
+      i++;
+    }
+  }
+  const splitChanged = split.map((r) => r.left.type !== 'context' || r.right.type !== 'context');
+  const sc = assignClusters(splitChanged);
+  split.forEach((r, idx) => (r.cluster = sc.ids[idx]));
+  return { split, splitChanged };
+}
 
 /** Assign a cluster id to every row from first to last change of a cluster; -1 elsewhere. */
 function assignClusters(changed: boolean[]): { ids: number[]; count: number } {
@@ -703,19 +750,17 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
   }, [highlight, diff?.original, diff?.modified, diff?.path]);
 
   const computed = useMemo(() => {
-    if (!diff || diff.binary) {
+    if (!diff || diff.binary || diff.too_large) {
       return {
         unified: [] as UnifiedRow[],
-        split: [] as SplitRow[],
+        changes: [] as ReturnType<typeof diffLines>,
         unifiedChanged: [] as boolean[],
-        splitChanged: [] as boolean[],
         hunks: [] as HunkMeta[],
         adds: 0,
         dels: 0,
         eolMismatch: false,
       };
     }
-
     // Index (LF) vs working tree (CRLF) would otherwise show every line as changed.
     const rawOld = diff.original || '';
     const rawNew = diff.modified || '';
@@ -725,8 +770,9 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
       eolMismatch ? rawNew.replace(/\r\n/g, '\n') : rawNew,
       { ignoreWhitespace }
     );
+    // Unified rows are always built (hunks and line metrics come from them); split rows only
+    // when the split view is shown (`splitRows` below).
     const unified: UnifiedRow[] = [];
-    const split: SplitRow[] = [];
 
     let oldNo = 1;
     let newNo = 1;
@@ -740,11 +786,6 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
         const lines = splitLinesPreserve(part.value);
         for (const text of lines) {
           unified.push({ type: 'context', oldLine: oldNo, newLine: newNo, text, cluster: -1 });
-          split.push({
-            left: { line: oldNo, text, type: 'context' },
-            right: { line: newNo, text, type: 'context' },
-            cluster: -1,
-          });
           oldNo++;
           newNo++;
         }
@@ -756,8 +797,6 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
         dels += remLines.length;
         adds += addLines.length;
 
-        const startOld = oldNo;
-        const startNew = newNo;
         const pairCount = Math.min(remLines.length, addLines.length);
         for (let k = 0; k < remLines.length; k++) {
           unified.push({
@@ -780,46 +819,20 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
           });
         }
 
-        const maxLen = Math.max(remLines.length, addLines.length);
-        for (let k = 0; k < maxLen; k++) {
-          const hasL = k < remLines.length;
-          const hasR = k < addLines.length;
-          split.push({
-            left: hasL
-              ? { line: startOld + k, text: remLines[k], type: 'remove' }
-              : { line: null, text: '', type: 'empty' },
-            right: hasR
-              ? { line: startNew + k, text: addLines[k], type: 'add' }
-              : { line: null, text: '', type: 'empty' },
-            pairHighlight: hasL && hasR,
-            cluster: -1,
-          });
-        }
         i += hasPair ? 2 : 1;
       } else {
         const lines = splitLinesPreserve(part.value);
         adds += lines.length;
-        const startNew = newNo;
         for (const text of lines) {
           unified.push({ type: 'add', oldLine: null, newLine: newNo++, text, cluster: -1 });
-        }
-        for (let k = 0; k < lines.length; k++) {
-          split.push({
-            left: { line: null, text: '', type: 'empty' },
-            right: { line: startNew + k, text: lines[k], type: 'add' },
-            cluster: -1,
-          });
         }
         i++;
       }
     }
 
     const unifiedChanged = unified.map((r) => r.type !== 'context');
-    const splitChanged = split.map((r) => r.left.type !== 'context' || r.right.type !== 'context');
     const uc = assignClusters(unifiedChanged);
-    const sc = assignClusters(splitChanged);
     unified.forEach((r, idx) => (r.cluster = uc.ids[idx]));
-    split.forEach((r, idx) => (r.cluster = sc.ids[idx]));
 
     // One patch per cluster, built from the unified rows (interior context included).
     const hunks: HunkMeta[] = [];
@@ -874,9 +887,14 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
     }
     if (cur) finish(unified.length - 1, hunks.length);
 
-    return { unified, split, unifiedChanged, splitChanged, hunks, adds, dels, eolMismatch };
+    return { unified, changes, unifiedChanged, hunks, adds, dels, eolMismatch };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [diff?.original, diff?.modified, diff?.path, diff?.binary, ignoreWhitespace]);
+  }, [diff?.original, diff?.modified, diff?.path, diff?.binary, diff?.too_large, ignoreWhitespace]);
+
+  const splitRows = useMemo(
+    () => (viewMode === 'split' ? buildSplitRows(computed.changes) : { split: [] as SplitRow[], splitChanged: [] as boolean[] }),
+    [viewMode, computed.changes]
+  );
 
   // Only the active layout is folded/built; the other one costs nothing until it is selected.
   const splitItems = useMemo(
@@ -884,13 +902,13 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
       viewMode !== 'split'
         ? []
         : buildFoldedItems(
-            computed.split,
-            computed.splitChanged,
-            computed.split.map((r) => r.cluster),
+            splitRows.split,
+            splitRows.splitChanged,
+            splitRows.split.map((r) => r.cluster),
             compactMode,
             expandedRanges
           ),
-    [viewMode, computed.split, computed.splitChanged, compactMode, expandedRanges]
+    [viewMode, splitRows, compactMode, expandedRanges]
   );
 
   const unifiedItems = useMemo(
@@ -912,8 +930,8 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
     () =>
       viewMode !== 'split'
         ? []
-        : computed.split.map((r) => (r.right.type !== 'empty' ? r.right.text : r.left.text)),
-    [viewMode, computed.split]
+        : splitRows.split.map((r) => (r.right.type !== 'empty' ? r.right.text : r.left.text)),
+    [viewMode, splitRows]
   );
   const unifiedScopeTexts = useMemo(
     () => (viewMode !== 'unified' ? [] : computed.unified.map((r) => r.text)),
@@ -992,19 +1010,44 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
     return () => ro.disconnect();
   }, [virtual, recomputeWin, diff?.path]);
 
-  // Measure real row heights so spacer math never drifts (zoom, fonts, borders).
+  // Measure real row heights so spacer math never drifts (zoom, fonts, borders). Each kind is
+  // measured once per layout (the first window may hold no fold); later scroll windows reuse it
+  // instead of forcing a layout read on every chunk.
+  const measuredRef = useRef<{ items: unknown; wrap: boolean; row: boolean; fold: boolean } | null>(null);
+  // Zoom changes dispatch `resize` (see App): row heights change with it, so measure again.
+  const [measureTick, setMeasureTick] = useState(0);
+  useEffect(() => {
+    let raf = 0;
+    const onResize = () => {
+      measuredRef.current = null;
+      if (!raf) raf = requestAnimationFrame(() => ((raf = 0), setMeasureTick((t) => t + 1)));
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      cancelAnimationFrame(raf);
+    };
+  }, []);
   useEffect(() => {
     if (!virtual) return;
     const sc = scrollContainerRef.current;
     if (!sc) return;
-    const r = sc.querySelector('tr[data-r]');
-    const f = sc.querySelector('tr[data-f]');
+    let m = measuredRef.current;
+    if (!m || m.items !== activeItems || m.wrap !== effectiveWrap) {
+      m = measuredRef.current = { items: activeItems, wrap: effectiveWrap, row: false, fold: false };
+    }
+    if (m.row && m.fold) return;
+    const r = m.row ? null : sc.querySelector('tr[data-r]');
+    const f = m.fold ? null : sc.querySelector('tr[data-f]');
+    if (r) m.row = true;
+    if (f) m.fold = true;
+    if (!r && !f) return;
     setDims((p) => {
       const nr = r ? r.getBoundingClientRect().height : p.row;
       const nf = f ? f.getBoundingClientRect().height : p.fold;
       return Math.abs(nr - p.row) < 0.05 && Math.abs(nf - p.fold) < 0.05 ? p : { row: nr, fold: nf };
     });
-  }, [virtual, win.start, win.end, activeItems, effectiveWrap]);
+  }, [virtual, win.start, win.end, activeItems, effectiveWrap, measureTick]);
 
   /** Rows marked for the live edit: its added rows ('add'), or for a pure deletion the removed
    * rows at its anchor line ('del'; removed rows have no new-side line number to match), or just
@@ -1637,7 +1680,16 @@ ${hunk.excerpt.slice(0, 3500)}
       </div>
 
       {/* Diff Body + VS Code Overview Ruler */}
-      {diff.binary ? (
+      {diff.too_large ? (
+        <EmptyState
+          size="lg"
+          icon={Binary}
+          title="File too large to diff"
+          description={<span className="font-mono text-[11.5px]">{diff.path}</span>}
+          action={<EmptyStateButton onClick={onSwitchToCode}>Open file</EmptyStateButton>}
+          className="flex-1"
+        />
+      ) : diff.binary ? (
         <EmptyState
           size="lg"
           icon={Binary}

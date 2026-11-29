@@ -313,6 +313,9 @@ fn read_git_config_remotes(dirs: &GitDirs) -> Option<(Vec<String>, Option<String
     Some((remotes, origin_url))
 }
 
+/// Key of a cached commit log: (limit, all branches, branch).
+type LogKey = (usize, bool, Option<String>);
+
 #[derive(Default)]
 struct GitCacheInner {
     workspace: PathBuf,
@@ -320,7 +323,7 @@ struct GitCacheInner {
     stashes: Option<(String, Vec<StashItem>)>,
     branches: Option<(String, BranchesRes)>,
     logs_fp: String,
-    logs: Vec<((usize, bool, Option<String>), CommitLogRes)>,
+    logs: Vec<(LogKey, CommitLogRes)>,
     last_dirty: Option<(bool, bool)>,
     recent_fp: Option<(Instant, String)>,
     prewarmed_status: Option<(Instant, GitStatusRes)>,
@@ -534,6 +537,65 @@ pub struct GitDiffRes {
     pub modified: String,
     pub patch: String,
     pub binary: bool,
+    /// A side is over [`MAX_DIFF_BYTES`]: no text is sent (the viewer would not cope anyway).
+    pub too_large: bool,
+}
+
+/// Largest side of a text diff that is sent to the viewer.
+const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+
+/// One side of a diff as read from git or the working tree.
+enum DiffSide {
+    Missing,
+    Bytes(Vec<u8>),
+    TooLarge,
+}
+
+impl DiffSide {
+    fn from_git(res: Result<(bool, Vec<u8>, String), String>) -> Self {
+        match res {
+            Ok((true, b, _)) if b.len() > MAX_DIFF_BYTES => Self::TooLarge,
+            Ok((true, b, _)) => Self::Bytes(b),
+            _ => Self::Missing,
+        }
+    }
+
+    /// Reads a working-tree file, checking its size first so a huge one is never loaded.
+    async fn from_file(full: Option<PathBuf>) -> Self {
+        let Some(full) = full else { return Self::Missing };
+        match tokio::fs::metadata(&full).await {
+            Ok(m) if m.len() > MAX_DIFF_BYTES as u64 => Self::TooLarge,
+            Ok(_) => tokio::fs::read(&full).await.map_or(Self::Missing, Self::Bytes),
+            Err(_) => Self::Missing,
+        }
+    }
+
+    fn is_binary(&self) -> bool {
+        matches!(self, Self::Bytes(b) if is_binary_bytes(b))
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Bytes(b) => utf8_owned(b),
+            _ => String::new(),
+        }
+    }
+}
+
+/// The response for two diff sides: binary and oversized files carry no text.
+fn diff_res(path: String, staged: bool, original: DiffSide, modified: DiffSide) -> GitDiffRes {
+    let binary = original.is_binary() || modified.is_binary();
+    let too_large = !binary && (matches!(original, DiffSide::TooLarge) || matches!(modified, DiffSide::TooLarge));
+    let text = binary || too_large;
+    GitDiffRes {
+        path,
+        staged,
+        original: if text { String::new() } else { original.into_text() },
+        modified: if text { String::new() } else { modified.into_text() },
+        patch: String::new(),
+        binary,
+        too_large,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1595,7 +1657,7 @@ async fn compute_diff(
     rel: String,
     staged: bool,
 ) -> Result<GitDiffRes, (StatusCode, String)> {
-    let (original, modified) = if staged {
+    if staged {
         let head_spec = format!("HEAD:{}", rel);
         let idx_spec = format!(":{}", rel);
         let head_args = ["show", head_spec.as_str()];
@@ -1604,85 +1666,21 @@ async fn compute_diff(
             run_git_bytes(ws, &head_args),
             run_git_bytes(ws, &idx_args),
         );
-        let (ok_orig, orig_bytes, _) = orig_res.unwrap_or((false, Vec::new(), String::new()));
-        let (ok_mod, mod_bytes, _) = mod_res.unwrap_or((false, Vec::new(), String::new()));
-        if (ok_orig && is_binary_bytes(&orig_bytes)) || (ok_mod && is_binary_bytes(&mod_bytes)) {
-            return Ok(GitDiffRes {
-                path: rel,
-                staged,
-                original: String::new(),
-                modified: String::new(),
-                patch: String::new(),
-                binary: true,
-            });
-        }
-        (
-            if ok_orig {
-                utf8_owned(orig_bytes)
-            } else {
-                String::new()
-            },
-            if ok_mod {
-                utf8_owned(mod_bytes)
-            } else {
-                String::new()
-            },
-        )
-    } else {
-        // Compare index (if file is staged too, VS Code compares index vs working tree) or HEAD vs working tree.
-        let idx_spec = format!(":{}", rel);
-        let idx_args = ["show", idx_spec.as_str()];
-        let safe_full = resolve_safe_path(ws, &rel).ok();
-        let (idx_res, wt_bytes) = tokio::join!(
-            run_git_bytes(ws, &idx_args),
-            async {
-                match safe_full {
-                    Some(full) => tokio::fs::read(&full).await.ok(),
-                    None => None,
-                }
-            },
-        );
-        let (ok_idx, idx_bytes, _) = idx_res.unwrap_or((false, Vec::new(), String::new()));
-        let (orig_ok, orig_bytes) = if ok_idx {
-            (true, idx_bytes)
-        } else {
+        return Ok(diff_res(rel, staged, DiffSide::from_git(orig_res), DiffSide::from_git(mod_res)));
+    }
+    // Compare index (if file is staged too, VS Code compares index vs working tree) or HEAD vs working tree.
+    let idx_spec = format!(":{}", rel);
+    let idx_args = ["show", idx_spec.as_str()];
+    let safe_full = resolve_safe_path(ws, &rel).ok();
+    let (idx_res, wt) = tokio::join!(run_git_bytes(ws, &idx_args), DiffSide::from_file(safe_full));
+    let original = match DiffSide::from_git(idx_res) {
+        DiffSide::Missing => {
             let head_spec = format!("HEAD:{}", rel);
-            let (ok_head, head_bytes, _) = run_git_bytes(ws, &["show", &head_spec])
-                .await
-                .unwrap_or((false, Vec::new(), String::new()));
-            (ok_head, head_bytes)
-        };
-        if (orig_ok && is_binary_bytes(&orig_bytes))
-            || wt_bytes.as_deref().map(is_binary_bytes).unwrap_or(false)
-        {
-            return Ok(GitDiffRes {
-                path: rel,
-                staged,
-                original: String::new(),
-                modified: String::new(),
-                patch: String::new(),
-                binary: true,
-            });
+            DiffSide::from_git(run_git_bytes(ws, &["show", &head_spec]).await)
         }
-        let original_text = if orig_ok {
-            utf8_owned(orig_bytes)
-        } else {
-            String::new()
-        };
-        let modified_text = wt_bytes
-            .map(utf8_owned)
-            .unwrap_or_default();
-        (original_text, modified_text)
+        side => side,
     };
-
-    Ok(GitDiffRes {
-        path: rel,
-        staged,
-        original,
-        modified,
-        patch: String::new(),
-        binary: false,
-    })
+    Ok(diff_res(rel, staged, original, wt))
 }
 
 /// Pre-warms git status, branches, commit log, and the first modified file's diff in parallel
@@ -2496,37 +2494,7 @@ pub async fn get_commit_diff(
         run_git_bytes(&ws, &orig_args),
         run_git_bytes(&ws, &mod_args),
     );
-
-    let (ok_orig, orig_bytes, _) = orig_res.unwrap_or((false, Vec::new(), String::new()));
-    let (ok_mod, mod_bytes, _) = mod_res.unwrap_or((false, Vec::new(), String::new()));
-
-    if (ok_orig && is_binary_bytes(&orig_bytes)) || (ok_mod && is_binary_bytes(&mod_bytes)) {
-        return Ok(Json(GitDiffRes {
-            path: rel,
-            staged: false,
-            original: String::new(),
-            modified: String::new(),
-            patch: String::new(),
-            binary: true,
-        }));
-    }
-
-    Ok(Json(GitDiffRes {
-        path: rel,
-        staged: false,
-        original: if ok_orig {
-            utf8_owned(orig_bytes)
-        } else {
-            String::new()
-        },
-        modified: if ok_mod {
-            utf8_owned(mod_bytes)
-        } else {
-            String::new()
-        },
-        patch: String::new(),
-        binary: false,
-    }))
+    Ok(Json(diff_res(rel, false, DiffSide::from_git(orig_res), DiffSide::from_git(mod_res))))
 }
 
 pub async fn get_commit_patch(
@@ -2580,45 +2548,8 @@ pub async fn compare_diff(
     let orig_spec = format!("{}:{}", base, old_rel);
     let safe_full = resolve_safe_path(&ws, &rel).ok();
     let show_args = ["show", orig_spec.as_str()];
-    let (orig_res, wt_bytes) = tokio::join!(
-        run_git_bytes(&ws, &show_args),
-        async {
-            match safe_full {
-                Some(full) => tokio::fs::read(&full).await.ok(),
-                None => None,
-            }
-        },
-    );
-    let (ok_orig, orig_bytes, _) = orig_res.unwrap_or((false, Vec::new(), String::new()));
-    if (ok_orig && is_binary_bytes(&orig_bytes))
-        || wt_bytes.as_deref().map(is_binary_bytes).unwrap_or(false)
-    {
-        return Ok(Json(GitDiffRes {
-            path: rel,
-            staged: false,
-            original: String::new(),
-            modified: String::new(),
-            patch: String::new(),
-            binary: true,
-        }));
-    }
-
-    let modified_text = wt_bytes
-        .map(utf8_owned)
-        .unwrap_or_default();
-
-    Ok(Json(GitDiffRes {
-        path: rel,
-        staged: false,
-        original: if ok_orig {
-            utf8_owned(orig_bytes)
-        } else {
-            String::new()
-        },
-        modified: modified_text,
-        patch: String::new(),
-        binary: false,
-    }))
+    let (orig_res, wt) = tokio::join!(run_git_bytes(&ws, &show_args), DiffSide::from_file(safe_full));
+    Ok(Json(diff_res(rel, false, DiffSide::from_git(orig_res), wt)))
 }
 
 pub async fn cherry_pick(
@@ -3224,7 +3155,7 @@ mod tests {
     #[test]
     fn test_parse_z_diff_files_handles_modify_rename_and_binary() {
         let name_status = b"M\0src/app.ts\0R100\0old/name.rs\0new/name.rs\0A\0assets/logo.png\0";
-        let numstat = b"10\t2\tsrc/app.ts\03\t1\t\0old/name.rs\0new/name.rs\0-\t-\tassets/logo.png\0";
+        let numstat = b"10\t2\tsrc/app.ts\x003\t1\t\0old/name.rs\0new/name.rs\0-\t-\tassets/logo.png\0";
         let files = parse_z_diff_files(name_status, numstat);
         assert_eq!(files.len(), 3);
         assert_eq!(files[0].path, "src/app.ts");

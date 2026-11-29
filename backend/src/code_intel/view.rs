@@ -106,8 +106,7 @@ fn view_budget(ws: &Path, path: &str, target: Option<&str>, cwd: Option<&Path>, 
             Some(l) => format!("{prefix}# {rel} {l}\n"),
             None => format!("{prefix}# {rel} ({n} lines)\n"),
         };
-        let mut shown = 0usize;
-        for i in from..=to {
+        for (shown, i) in (from..=to).enumerate() {
             let line = show_line(&doc, i);
             if shown >= max_lines || (shown > 0 && out.len() + line.len() > max_bytes) {
                 out.push_str(&format!(
@@ -124,7 +123,6 @@ fn view_budget(ws: &Path, path: &str, target: Option<&str>, cwd: Option<&Path>, 
             }
             out.push_str(&line);
             out.push('\n');
-            shown += 1;
         }
         return Ok(out);
     }
@@ -137,11 +135,7 @@ fn view_budget(ws: &Path, path: &str, target: Option<&str>, cwd: Option<&Path>, 
     let mut out = format!("{prefix}# {rel} ({n} lines, {} sections)\n", sections.len());
     let mut shown = 0usize;
     for (si, (from, to, label)) in sections.iter().enumerate() {
-        if si > 0 {
-            out.push_str(&format!("-- {label} --\n"));
-        } else {
-            out.push_str(&format!("-- {label} --\n"));
-        }
+        out.push_str(&format!("-- {label} --\n"));
         for i in *from..=*to {
             let line = show_line(&doc, i);
             if shown >= max_lines || (shown > 0 && out.len() + line.len() > max_bytes) {

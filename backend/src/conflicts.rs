@@ -437,8 +437,8 @@ mod tests {
 
     #[test]
     fn parses_unmerged_stages_into_kinds() {
-        let raw = b"100644 aaa 1\tsrc/a.rs\0100644 bbb 2\tsrc/a.rs\0100644 ccc 3\tsrc/a.rs\0\
-100644 ddd 1\tgone.txt\0100644 eee 2\tgone.txt\0100644 fff 2\tnew.txt\0100644 ggg 3\tnew.txt\0";
+        let raw = b"100644 aaa 1\tsrc/a.rs\x00100644 bbb 2\tsrc/a.rs\x00100644 ccc 3\tsrc/a.rs\0\
+100644 ddd 1\tgone.txt\x00100644 eee 2\tgone.txt\x00100644 fff 2\tnew.txt\x00100644 ggg 3\tnew.txt\0";
         let m = parse_unmerged(raw);
         assert_eq!(kind_for(&m["src/a.rs"]), "both_modified");
         assert_eq!(kind_for(&m["gone.txt"]), "deleted_by_them");

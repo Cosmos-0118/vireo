@@ -390,7 +390,7 @@ pub(crate) fn canon_edit(v: &Value) -> Value {
         other => return other,
     };
     let at = map.remove("at");
-    if map.get("start").map_or(true, Value::is_null) {
+    if map.get("start").is_none_or(Value::is_null) {
         if let Some(a) = at.filter(|a| !a.is_null()) {
             map.insert("start".into(), a);
         }
@@ -413,7 +413,7 @@ pub(crate) fn canon_edit(v: &Value) -> Value {
                     "before" | "insert_before" => "insert_before",
                     _ => "replace",
                 };
-                if map.get("op").map_or(true, Value::is_null) {
+                if map.get("op").is_none_or(Value::is_null) {
                     map.insert("op".into(), Value::String(op.into()));
                 }
             }
@@ -447,9 +447,9 @@ fn resolve_old_text(doc: &Doc, old: &str, new: &str, lo: usize, hi: usize) -> Ol
     }
     let mut hay = String::new();
     let mut starts = Vec::with_capacity(hi - lo + 2);
-    for r in lo..=hi {
+    for line in &doc.lines[lo..=hi] {
         starts.push(hay.len());
-        hay.push_str(&doc.lines[r]);
+        hay.push_str(line);
         hay.push('\n');
     }
     starts.push(hay.len());

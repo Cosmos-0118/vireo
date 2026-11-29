@@ -105,7 +105,7 @@ fn classify_event_path(
         for comp in rel.split('/') {
             if comp == ".git" {
                 let in_git = rel.strip_prefix(".git/").unwrap_or("");
-                return git_rel_relevant(in_git).then(|| rel);
+                return git_rel_relevant(in_git).then_some(rel);
             }
             if is_ignored_dir_name(comp) {
                 return None;
@@ -302,11 +302,10 @@ pub fn spawn_watcher(
                                     pending.insert(".git/HEAD".to_string(), seq);
                                     continue;
                                 }
-                                if p.parent() == Some(current_ws.as_path()) && p.is_dir() {
-                                    if name != ".git" && !is_ignored_dir_name(name) {
+                                if p.parent() == Some(current_ws.as_path()) && p.is_dir()
+                                    && name != ".git" && !is_ignored_dir_name(name) {
                                         let _ = w.watch(p, RecursiveMode::Recursive);
                                     }
-                                }
                                 // If `.git/logs/refs` or `.git/reftable` appeared lazily (e.g. first stash),
                                 // re-attach git watches so future updates are caught.
                                 if let Some(gd) = git_watch.dirs.clone() {

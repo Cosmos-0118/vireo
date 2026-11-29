@@ -75,38 +75,62 @@ impl Cx {
     }
 }
 
+/// A throwaway index file for snapshots; deleted on drop.
+struct SnapIndex(PathBuf);
+
+impl SnapIndex {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("vireo-idx-{}", uuid::Uuid::new_v4())))
+    }
+}
+
+impl Drop for SnapIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Snapshots the working tree (tracked + untracked, honouring .gitignore) into a tree object
 /// using a throwaway index, so the user's real index and working tree are never touched.
 pub async fn snapshot_tree(ws: &Path) -> Result<String, String> {
-    let (is_repo, real_index) = {
-        let inside = git(ws, &["rev-parse", "--is-inside-work-tree"], None).await?;
-        let idx = git(ws, &["rev-parse", "--git-path", "index"], None).await?;
-        let p = PathBuf::from(text(&idx));
-        (inside.ok, if p.is_absolute() { p } else { ws.join(p) })
-    };
-    if !is_repo {
-        return Err("Not a git repository".to_string());
-    }
+    snapshot_with(ws, &SnapIndex::new(), true).await
+}
 
-    let tmp = std::env::temp_dir().join(format!("vireo-idx-{}", uuid::Uuid::new_v4()));
-    // Seeding from the real index lets git reuse its stat cache instead of re-hashing every file.
-    let seeded = std::fs::copy(&real_index, &tmp).is_ok();
-    let mut add = git(ws, &["add", "-A"], Some(&tmp)).await;
-    if seeded && !matches!(&add, Ok(o) if o.ok) {
-        let _ = std::fs::remove_file(&tmp);
-        add = git(ws, &["add", "-A"], Some(&tmp)).await;
+/// Snapshot through `idx`. With `seed`, the index starts as a copy of the real one so git can
+/// reuse its stat cache instead of re-hashing every file. Without it, `idx` is reused as is:
+/// after an earlier snapshot it already holds fresh stat data for every file, untracked ones
+/// included, so only files changed since are hashed. `add -A` makes the index match the working
+/// tree whatever it started from, so the tree is the same either way.
+async fn snapshot_with(ws: &Path, idx: &SnapIndex, seed: bool) -> Result<String, String> {
+    let tmp = &idx.0;
+    let mut seeded = false;
+    if seed {
+        let out = git(ws, &["rev-parse", "--is-inside-work-tree", "--git-path", "index"], None).await?;
+        let s = text(&out);
+        let mut lines = s.lines();
+        if !out.ok || lines.next().map(str::trim) != Some("true") {
+            return Err("Not a git repository".to_string());
+        }
+        let p = PathBuf::from(lines.next().unwrap_or(".git/index").trim());
+        let real_index = if p.is_absolute() { p } else { ws.join(p) };
+        let _ = std::fs::remove_file(tmp);
+        seeded = std::fs::copy(&real_index, tmp).is_ok();
     }
-    let result = match add {
-        Ok(o) if o.ok => match git(ws, &["write-tree"], Some(&tmp)).await {
+    let mut add = git(ws, &["add", "-A"], Some(tmp)).await;
+    // A seed or reused index git cannot use: start from an empty one.
+    if !matches!(&add, Ok(o) if o.ok) && (seeded || !seed) {
+        let _ = std::fs::remove_file(tmp);
+        add = git(ws, &["add", "-A"], Some(tmp)).await;
+    }
+    match add {
+        Ok(o) if o.ok => match git(ws, &["write-tree"], Some(tmp)).await {
             Ok(t) if t.ok => Ok(text(&t)),
             Ok(t) => Err(t.stderr),
             Err(e) => Err(e),
         },
         Ok(o) => Err(o.stderr),
         Err(e) => Err(e),
-    };
-    let _ = std::fs::remove_file(&tmp);
-    result
+    }
 }
 
 fn is_zero_sha(s: &str) -> bool {
@@ -344,6 +368,9 @@ pub async fn create_checkpoint(
 pub struct TurnTracker {
     enabled: bool,
     pre_tree: Option<String>,
+    /// Workspace and index of the pre-turn snapshot; the index is reused for the post-turn one.
+    pre_ws: Option<PathBuf>,
+    pre_index: Option<SnapIndex>,
     touched: HashSet<String>,
     /// A shell command (or other opaque mutation) ran: any changed file may be ours.
     opaque: bool,
@@ -382,7 +409,7 @@ fn is_read_only_command(cmd: &str) -> bool {
 
 impl TurnTracker {
     pub fn new(enabled: bool) -> Self {
-        Self { enabled, pre_tree: None, touched: HashSet::new(), opaque: false }
+        Self { enabled, pre_tree: None, pre_ws: None, pre_index: None, touched: HashSet::new(), opaque: false }
     }
 
     /// Silently records the pre-turn state. Emits nothing.
@@ -391,7 +418,12 @@ impl TurnTracker {
             return;
         }
         let ws = state.workspace_path().await;
-        self.pre_tree = snapshot_tree(&ws).await.ok();
+        let idx = SnapIndex::new();
+        self.pre_tree = snapshot_with(&ws, &idx, true).await.ok();
+        if self.pre_tree.is_some() {
+            self.pre_ws = Some(ws);
+            self.pre_index = Some(idx);
+        }
     }
 
     pub fn note_tool(&mut self, name: &str, args: &Value) {
@@ -411,7 +443,7 @@ impl TurnTracker {
                     self.opaque = true;
                 }
             }
-            "ast" if args.get("rewrite").and_then(|v| v.as_str()).map_or(false, |r| !r.is_empty()) => {
+            "ast" if args.get("rewrite").and_then(|v| v.as_str()).is_some_and(|r| !r.is_empty()) => {
                 self.opaque = true
             }
             _ => {}
@@ -425,8 +457,26 @@ impl TurnTracker {
         tx: Option<&mpsc::Sender<Result<Event, Infallible>>>,
     ) -> Option<Checkpoint> {
         let pre = self.pre_tree.take()?;
+        let pre_ws = self.pre_ws.take();
+        let idx = self.pre_index.take();
+        // Nothing this turn could claim (no file tool, no opaque command): the result would be
+        // empty whatever the tree shows, so skip the post-turn snapshot.
+        if !self.opaque && self.touched.is_empty() {
+            return None;
+        }
         let ws = state.workspace_path().await;
-        let post = snapshot_tree(&ws).await.ok()?;
+        // The workspace was switched mid-turn: the two trees would compare different repos.
+        if pre_ws.as_deref().is_some_and(|p| p != ws) {
+            return None;
+        }
+        let post = match &idx {
+            Some(idx) => match snapshot_with(&ws, idx, false).await {
+                Ok(t) => t,
+                Err(_) => snapshot_tree(&ws).await.ok()?,
+            },
+            None => snapshot_tree(&ws).await.ok()?,
+        };
+        drop(idx);
         if post == pre {
             return None;
         }

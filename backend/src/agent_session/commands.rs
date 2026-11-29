@@ -36,7 +36,7 @@ pub fn from_claude_init(init: &Value) -> Vec<SlashCommand> {
             })
         })
         .collect();
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out.dedup_by(|a, b| a.name == b.name);
     out
 }
@@ -77,7 +77,7 @@ pub fn from_codex_skills(result: &Value) -> Vec<SlashCommand> {
             out.push(SlashCommand { name: name.to_string(), description, hint: None, source: "skill".into() });
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out.dedup_by(|a, b| a.name == b.name);
     out
 }
@@ -111,7 +111,7 @@ pub fn from_acp(list: &Value) -> Vec<SlashCommand> {
             })
         })
         .collect();
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 

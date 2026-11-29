@@ -1,6 +1,7 @@
 import { FolderDashed, MagnifyingGlass } from '@phosphor-icons/react';
 import { EmptyState } from './ui/EmptyState';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useKeptScroll } from './useRowWindow';
 import { setPathDrag } from '../utils/dnd';
 import {
   AtSign,
@@ -119,6 +120,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   const [busy, setBusy] = useState(false);
   const [revealTarget, setRevealTarget] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const onTreeScroll = useKeptScroll(active, scrollRef);
   const childrenRef = useRef(children);
   childrenRef.current = children;
   const expandedRef = useRef(expanded);
@@ -345,7 +347,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
       el.scrollIntoView({ block: 'center' });
       setRevealTarget(null);
     }
-  }, [revealTarget, rows]);
+  }, [revealTarget, rows, active]);
 
   const runGit = useCallback(
     async (fn: () => Promise<void>) => {
@@ -730,6 +732,10 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     );
   };
 
+  // Hidden behind another sidebar tab: state (tree, expansion, filter) stays in this component,
+  // but the rows are not kept in the DOM; an expanded tree can be thousands of them.
+  if (!active) return null;
+
   return (
     <div className="flex-1 flex flex-col min-h-0">
       <div className="flex items-center justify-between h-10 px-3.5 border-b border-[var(--border)] shrink-0">
@@ -800,6 +806,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
 
       <div
         ref={scrollRef}
+        onScroll={onTreeScroll}
         className="flex-1 overflow-y-auto py-1.5"
         onContextMenu={(e) => {
           e.preventDefault();

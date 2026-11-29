@@ -199,3 +199,34 @@ async fn crlf_files_round_trip_with_autocrlf() {
     redo(&state, &cp.id).await;
     assert_eq!(read(&dir, "a.txt"), "a\r\nc\r\n");
 }
+
+#[tokio::test]
+async fn reused_snapshot_index_sees_new_and_deleted_files() {
+    let (state, dir) = setup(&[("keep.txt", "k\n"), ("gone.txt", "g\n"), ("untracked.txt", "u\n")]);
+    let mut t = TurnTracker::new(true);
+    t.begin(&state).await;
+    assert!(t.pre_index.as_ref().is_some_and(|i| i.0.exists()));
+    t.note_tool("run_command", &serde_json::json!({ "command": "cargo fmt" }));
+    write(&dir, "new.txt", "n\n");
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    write(&dir, "untracked.txt", "u2\n");
+    let cp = t.finish(&state, None).await.unwrap();
+    let mut paths: Vec<_> = cp.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, vec!["gone.txt", "new.txt", "untracked.txt"]);
+    // The post-turn tree is exactly what a fresh snapshot gives.
+    let fresh = snapshot_tree(&dir).await.unwrap();
+    let post: Vec<_> = diff_trees(&dir, &cp.tree_sha, &fresh).await.unwrap();
+    assert_eq!(post.len(), 3);
+}
+
+#[tokio::test]
+async fn turn_without_file_tools_skips_the_post_snapshot() {
+    let (state, dir) = setup(&[("a.txt", "a\n")]);
+    let mut t = TurnTracker::new(true);
+    t.begin(&state).await;
+    let idx = t.pre_index.as_ref().unwrap().0.clone();
+    write(&dir, "a.txt", "changed by someone else\n");
+    assert!(t.finish(&state, None).await.is_none());
+    assert!(!idx.exists(), "snapshot index is cleaned up");
+}

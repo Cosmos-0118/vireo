@@ -265,7 +265,7 @@ impl CodexSession {
                             { "type": "skill", "name": name, "path": path },
                             { "type": "text", "text": text },
                         ]);
-                        params.as_object_mut().map(|o| o.extend(self.turn_overrides(input).as_object().cloned().unwrap_or_default()));
+                        if let Some(o) = params.as_object_mut() { o.extend(self.turn_overrides(input).as_object().cloned().unwrap_or_default()) }
                         return ("turn/start", params);
                     }
                 }
@@ -664,7 +664,7 @@ impl CodexSession {
             "mcpServer/elicitation/request" => {
                 let server = params["serverName"].as_str().unwrap_or("mcp").to_string();
                 let message = params["message"].as_str().unwrap_or("").to_string();
-                let simple = params["requestedSchema"]["properties"].as_object().map_or(true, |p| p.is_empty());
+                let simple = params["requestedSchema"]["properties"].as_object().is_none_or(|p| p.is_empty());
                 if !simple {
                     rpc.respond(&id, json!({ "action": "decline" }));
                     return;

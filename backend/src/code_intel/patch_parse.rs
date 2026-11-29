@@ -94,7 +94,10 @@ fn is_file_header(l: &str) -> bool {
         || t.starts_with("*** Update File:")
 }
 
-fn parse_anchored_header(h: &str) -> Option<(AnchorKind, (usize, String), (usize, String))> {
+/// (kind, start anchor, end anchor) of an `@@ N#hh..M#hh` header.
+type AnchoredHeader = (AnchorKind, (usize, String), (usize, String));
+
+fn parse_anchored_header(h: &str) -> Option<AnchoredHeader> {
     let re = lazy_re!(
         r"^(?i:(after|before|replace|delete)\s+)?\[?(\d+(?:#[0-9A-Fa-f]{2})?)(?:\s*(?:\.\.|-)\s*(\d+(?:#[0-9A-Fa-f]{2})?))?\]?$"
     );
@@ -177,11 +180,11 @@ pub(crate) fn parse_patch(text: &str) -> Result<Vec<FileOp>, String> {
             while i < lines.len() && !is_file_header(lines[i]) {
                 let b = lines[i];
                 if literal && !b.trim().is_empty() {
-                    body.extend(std::iter::repeat(String::new()).take(blanks));
+                    body.extend(std::iter::repeat_n(String::new(), blanks));
                     blanks = 0;
                     body.push(b.to_string());
                 } else if let Some(rest) = b.strip_prefix('+') {
-                    body.extend(std::iter::repeat(String::new()).take(blanks));
+                    body.extend(std::iter::repeat_n(String::new(), blanks));
                     blanks = 0;
                     body.push(strip_hashline_prefix(rest).to_string());
                 } else if b.trim().is_empty() {
@@ -275,7 +278,7 @@ pub(crate) fn parse_patch(text: &str) -> Result<Vec<FileOp>, String> {
                     Hunk::BadAnchor { .. } => {}
                     Hunk::Edge { new, .. } => {
                         if let Some(rest) = b.strip_prefix('+') {
-                            new.extend(std::iter::repeat(String::new()).take(pending_blanks));
+                            new.extend(std::iter::repeat_n(String::new(), pending_blanks));
                             pending_blanks = 0;
                             new.push(strip_hashline_prefix(rest).to_string());
                         } else {
@@ -287,7 +290,7 @@ pub(crate) fn parse_patch(text: &str) -> Result<Vec<FileOp>, String> {
                     }
                     Hunk::Anchored { new, header, kind, .. } | Hunk::Symbol { new, header, kind, .. } => {
                         if let Some(rest) = b.strip_prefix('+') {
-                            new.extend(std::iter::repeat(String::new()).take(pending_blanks));
+                            new.extend(std::iter::repeat_n(String::new(), pending_blanks));
                             pending_blanks = 0;
                             new.push(strip_hashline_prefix(rest).to_string());
                         } else if b.trim().is_empty() {

@@ -44,6 +44,8 @@ pub struct Checkpoint {
     pub redo_files: Option<Vec<CheckpointFileDelta>>,
 }
 
+/// Answers awaited from the user for a running agent, keyed by `(turn_id, request_id)`.
+pub type PendingAnswers<T> = Arc<std::sync::Mutex<HashMap<(String, String), oneshot::Sender<T>>>>;
 #[derive(Clone)]
 pub struct AppState {
     pub workspace: Arc<RwLock<PathBuf>>,
@@ -56,9 +58,9 @@ pub struct AppState {
     pub main_window: Arc<OnceLock<tauri::WebviewWindow>>,
     /// Tool-permission prompts from a running agent CLI awaiting the user's answer,
     /// keyed by `(turn_id, request_id)`.
-    pub pending_permissions: Arc<std::sync::Mutex<HashMap<(String, String), oneshot::Sender<PermissionDecision>>>>,
+    pub pending_permissions: PendingAnswers<PermissionDecision>,
     /// Multiple-choice questions from a running agent awaiting the user's answer, same keying.
-    pub pending_questions: Arc<std::sync::Mutex<HashMap<(String, String), oneshot::Sender<QuestionAnswer>>>>,
+    pub pending_questions: PendingAnswers<QuestionAnswer>,
     /// Long-lived agent CLI processes, one per chat thread.
     pub sessions: Arc<crate::agent_session::SessionManager>,
     /// Currently running chat turns (CLI sessions and direct API loops), keyed by `thread_id`.

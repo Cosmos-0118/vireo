@@ -47,6 +47,9 @@ pub struct PtyQuery {
     pub cwd: Option<String>,
     /// JSON object of extra environment variables for the spawned shell.
     pub env: Option<String>,
+    /// Hold the session without streaming it: the client's tab exists but its emulator was
+    /// freed. Keeps the shell from being reaped as detached and reports its exit; never spawns.
+    pub parked: Option<bool>,
 }
 
 /// Per-session spawn options beyond the shell command: sub-directory and environment.
@@ -507,7 +510,7 @@ fn subdirs_newest_filtered(dir: &Path, prefix: Option<&str>) -> Vec<PathBuf> {
             (mtime, e.path())
         })
         .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.sort_by_key(|e| std::cmp::Reverse(e.0));
     v.into_iter().map(|(_, p)| p).collect()
 }
 
@@ -1488,16 +1491,74 @@ pub async fn kill_pty(Query(q): Query<KillQuery>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+/// A parked client: counts as attached (so the shell is not reaped), keeps its cursor at the
+/// ring end (so it never holds the reader back), sends no output, and closes with 1000 when the
+/// shell exits. The client re-attaches normally (with replay) when the tab is shown again.
+async fn hold_parked(socket: WebSocket, sid: &str) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let session = sessions()
+        .lock()
+        .unwrap()
+        .get(sid)
+        .filter(|s| !s.exited.load(Ordering::SeqCst))
+        .cloned();
+    let Some(session) = session else {
+        let _ = ws_tx
+            .send(Message::Close(Some(CloseFrame { code: 1000, reason: "exited".into() })))
+            .await;
+        return;
+    };
+    let end = session.ring.lock().unwrap().end();
+    let attachment = Attachment::new(session.clone(), end);
+    let mut updates = session.updates.subscribe();
+    let follow = async {
+        loop {
+            let exited = session.exited.load(Ordering::SeqCst);
+            attachment.cursor.store(session.ring.lock().unwrap().end(), Ordering::Relaxed);
+            if exited || updates.changed().await.is_err() {
+                return true;
+            }
+        }
+    };
+    let client_gone = async {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                Message::Close(_) => break,
+                Message::Text(txt) => {
+                    if matches!(serde_json::from_str::<ClientPtyMsg>(&txt), Ok(ClientPtyMsg::Kill)) {
+                        session.kill();
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    let exited = tokio::select! {
+        e = follow => e,
+        _ = client_gone => false,
+    };
+    drop(attachment);
+    if exited {
+        let _ = ws_tx
+            .send(Message::Close(Some(CloseFrame { code: 1000, reason: "exited".into() })))
+            .await;
+    }
+}
 async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
     static NEXT_ANON: AtomicUsize = AtomicUsize::new(1);
     ensure_reaper();
+    if q.parked == Some(true) {
+        if let Some(sid) = q.sid.as_deref().filter(|s| !s.is_empty()) {
+            return hold_parked(socket, sid).await;
+        }
+    }
 
     let workspace = state.workspace_path().await;
     let cols = q.cols.unwrap_or(110).max(20);
     let rows = q.rows.unwrap_or(28).max(5);
 
     // Without a sid the shell is private to this socket and dies with it.
-    let ephemeral = q.sid.as_deref().map_or(true, str::is_empty);
+    let ephemeral = q.sid.as_deref().is_none_or(str::is_empty);
     let sid = match q.sid.clone().filter(|s| !s.is_empty()) {
         Some(s) => s,
         None => format!("anon-{}", NEXT_ANON.fetch_add(1, Ordering::Relaxed)),

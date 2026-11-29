@@ -1173,7 +1173,7 @@ pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<Str
     order.sort_by(|a, b| b.1.cmp(&a.1).then(entries[a.0].rel.cmp(&entries[b.0].rel)));
     // Bare map over a multi-project repo: interleave the big top-level dirs so one language's
     // symbol density can't blank out another subproject.
-    if tokens.is_empty() && dir.map_or(true, |d| d.trim().is_empty()) {
+    if tokens.is_empty() && dir.is_none_or(|d| d.trim().is_empty()) {
         let top = |i: usize| entries[i].rel.split_once('/').map_or(".", |(d, _)| d).to_string();
         let mut groups: Vec<(String, Vec<(usize, i64)>)> = Vec::new();
         for o in order.drain(..) {
@@ -1201,7 +1201,7 @@ pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<Str
         order.extend(rest);
     }
     // A bare `map` is an orientation overview, so keep it short; a query or dir earns more room.
-    let narrowed = dir.map_or(false, |d| !d.trim().is_empty());
+    let narrowed = dir.is_some_and(|d| !d.trim().is_empty());
     let budget = if !tokens.is_empty() { 7000 } else if narrowed { 8000 } else { 4500 };
     let mut out = dir_note.unwrap_or_default();
     if tokens.is_empty() {
@@ -1234,8 +1234,7 @@ pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<Str
         };
         out.push_str(&format!("# {} source files ({}){changed_note}; top-ranked below\n", entries.len(), listed.join(", ")));
     }
-    let mut shown = 0usize;
-    for (i, _) in &order {
+    for (shown, (i, _)) in order.iter().enumerate() {
         let e = &entries[*i];
         let mark = if dirty.contains(&e.rel) { " [M]" } else { "" };
         let mut block = format!("{} ({}){mark}\n", e.rel, e.nlines);
@@ -1266,7 +1265,6 @@ pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<Str
             break;
         }
         out.push_str(&block);
-        shown += 1;
     }
     if out.is_empty() {
         return Ok("No matches.".into());

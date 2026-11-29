@@ -252,9 +252,7 @@ fn walk_up_has(ws: &Path, rel: &str, files: &[&str]) -> Option<String> {
                 return Some((*f).to_string());
             }
         }
-        if parts.pop().is_none() {
-            return None;
-        }
+        parts.pop()?;
     }
 }
 
@@ -948,7 +946,7 @@ fn discover(ws: &Path) -> TasksRes {
         .filter(|t| seen.insert(t.id.clone()))
         .collect();
     // Stable sort keeps discovery order (root first) among equal scores.
-    tasks.sort_by(|a, b| b.score.cmp(&a.score));
+    tasks.sort_by_key(|t| std::cmp::Reverse(t.score));
     tasks.truncate(MAX_TASKS);
     TasksRes { tasks, default_task }
 }

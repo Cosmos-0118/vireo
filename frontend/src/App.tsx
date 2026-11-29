@@ -761,6 +761,7 @@ export function App() {
       a.path === b.path &&
       a.staged === b.staged &&
       a.binary === b.binary &&
+      !!a.too_large === !!b.too_large &&
       a.modified === b.modified &&
       a.original === b.original;
 
@@ -783,6 +784,7 @@ export function App() {
         if (
           activeTab.mode === 'diff' &&
           !d.binary &&
+          !d.too_large &&
           !activeTab.staged &&
           !snapshotsRef.current.has(activeTab.path) &&
           !inflightRef.current.has(activeTab.path)
@@ -1277,7 +1279,7 @@ export function App() {
         if (prev === undefined) {
           try {
             const d = await api.gitDiff(path, false);
-            if (!d.binary) prev = d.original;
+            if (!d.binary && !d.too_large) prev = d.original;
           } catch {
             // not in a repo: no baseline
           }

@@ -1,6 +1,7 @@
 import { MagnifyingGlass, ListMagnifyingGlass } from '@phosphor-icons/react';
 import { EmptyState, EmptyStateButton } from './ui/EmptyState';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useKeptScroll } from './useRowWindow';
 import {
   AtSign,
   Check,
@@ -140,6 +141,7 @@ export const SearchPane: React.FC<SearchPaneProps> = ({
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const onListScroll = useKeptScroll(active, listRef);
   const lastKeyRef = useRef('');
 
   // Git state --------------------------------------------------------------
@@ -800,6 +802,9 @@ export const SearchPane: React.FC<SearchPaneProps> = ({
   const showSummary = hasQuery && (searching || results || error);
   const anyExpanded = groups.some((g) => !collapsed.has(g.path));
 
+  // Hidden behind another sidebar tab: results and inputs stay in state, the DOM does not.
+  if (!active) return null;
+
   return (
     <div className="flex-1 flex flex-col min-h-0">
       {/* Zone 1: header */}
@@ -1054,6 +1059,7 @@ export const SearchPane: React.FC<SearchPaneProps> = ({
         ref={listRef}
         tabIndex={0}
         onKeyDown={onListKey}
+        onScroll={onListScroll}
         className="flex-1 overflow-y-auto py-1 outline-none"
       >
         {!hasQuery ? (

@@ -113,22 +113,80 @@ interface AgentThread {
   id: string;
   title: string;
   updatedAt: number;
-  messages: UiChatMessage[];
+  /** Only in lists saved before bodies moved to their own keys (see `loadThreads`). */
+  messages?: UiChatMessage[];
   /** The agent CLI's own conversation id per engine, so the thread resumes after a restart. */
   resumeIds?: Record<string, string>;
 }
 
 const MAX_THREADS = 20;
+// The list holds only thread metadata; each thread's messages live under their own key, so
+// finishing a turn writes one thread instead of re-serializing all twenty, and the panel keeps
+// only the open thread's messages in memory.
 const threadsKey = (ws: string) => `vireo-agent-threads:${ws}`;
+const threadBodyPrefix = (ws: string) => `vireo-agent-thread:${ws}:`;
+const threadBodyKey = (ws: string, id: string) => `${threadBodyPrefix(ws)}${id}`;
 const newThreadId = () => `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
 function loadThreads(ws: string): AgentThread[] {
   try {
     const raw = localStorage.getItem(threadsKey(ws));
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    // Older lists carried every thread's messages inline: move each into its own key. One that
+    // can't be written (storage full) stays inline and still opens.
+    let moved = false;
+    const list = (parsed as AgentThread[]).map((t) => {
+      if (!Array.isArray(t.messages)) return t;
+      try {
+        localStorage.setItem(threadBodyKey(ws, t.id), JSON.stringify(t.messages));
+      } catch {
+        return t;
+      }
+      moved = true;
+      const { messages: _inline, ...meta } = t;
+      return meta;
+    });
+    if (moved) {
+      try {
+        localStorage.setItem(threadsKey(ws), JSON.stringify(list));
+      } catch {
+        // keep the old list; the bodies just written are cleaned up as orphans later
+      }
+    }
+    return list;
   } catch {
     return [];
+  }
+}
+
+function loadThreadMessages(ws: string, t: AgentThread): UiChatMessage[] {
+  if (t.messages) return t.messages;
+  try {
+    const raw = localStorage.getItem(threadBodyKey(ws, t.id));
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? (parsed as UiChatMessage[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Removes saved thread bodies the list no longer names (deleted, or pushed past MAX_THREADS). */
+function pruneThreadBodies(ws: string, list: AgentThread[]) {
+  const keep = new Set(list.map((t) => t.id));
+  const prefix = threadBodyPrefix(ws);
+  const drop: string[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k?.startsWith(prefix)) continue;
+      const id = k.slice(prefix.length);
+      // Thread ids never contain ':', so a longer workspace path sharing this prefix is skipped.
+      if (/^t-[^:]+$/.test(id) && !keep.has(id)) drop.push(k);
+    }
+    drop.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // ignore
   }
 }
 
@@ -549,6 +607,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     } catch {
       // ignore
     }
+    pruneThreadBodies(threadStore.ws, threadStore.list);
   }, [threadStore]);
 
   useEffect(() => {
@@ -571,20 +630,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   useEffect(() => {
     if (running || messages.length === 0) return;
-    setThreadStore((prev) => ({
-      ws: prev.ws,
-      list: [
-        {
-          id: threadId,
-          title: threadTitle(messages),
-          updatedAt: Date.now(),
-          messages: slimMessages(messages),
-          resumeIds: threadResumeIds(resumeIdsRef.current, threadId),
-        },
-        ...prev.list.filter((t) => t.id !== threadId),
-      ].slice(0, MAX_THREADS),
-    }));
-  }, [messages, running, threadId]);
+    const ws = threadStore.ws;
+    try {
+      localStorage.setItem(threadBodyKey(ws, threadId), JSON.stringify(slimMessages(messages)));
+    } catch {
+      // storage full: the thread stays listed but its latest turns are not saved
+    }
+    setThreadStore((prev) =>
+      prev.ws !== ws
+        ? prev
+        : {
+            ws,
+            list: [
+              {
+                id: threadId,
+                title: threadTitle(messages),
+                updatedAt: Date.now(),
+                resumeIds: threadResumeIds(resumeIdsRef.current, threadId),
+              },
+              ...prev.list.filter((t) => t.id !== threadId),
+            ].slice(0, MAX_THREADS),
+          }
+    );
+  }, [messages, running, threadId, threadStore.ws]);
 
   useEffect(() => {
     if (draftAppend?.text) {
@@ -1124,7 +1192,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     setQuestions([]);
     clearActiveTurnState();
     Object.assign(resumeIdsRef.current, t.resumeIds ?? {});
-    setMessages(t.messages);
+    setMessages(loadThreadMessages(threadStore.ws, t));
     setExpandedTools({});
     setGroupOpen({});
     stickRef.current = true;

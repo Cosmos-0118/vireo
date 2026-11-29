@@ -109,8 +109,9 @@ pub(crate) fn syntax_note(doc: &Doc, row: usize, msg: &str, what: &str) -> Strin
         ""
     };
     let mut out = format!("⚠ {what} at {}: {msg}{hint}", doc.anchor(row));
-    for i in row.saturating_sub(1)..=(row + 1).min(n - 1) {
-        out.push_str(&format!("\n{} {}", if i == row { ">" } else { " " }, hl(i + 1, &doc.lines[i])));
+    let (lo, hi) = (row.saturating_sub(1), (row + 1).min(n - 1));
+    for (i, line) in doc.lines.iter().enumerate().take(hi + 1).skip(lo) {
+        out.push_str(&format!("\n{} {}", if i == row { ">" } else { " " }, hl(i + 1, line)));
     }
     out
 }

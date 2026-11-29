@@ -47,6 +47,7 @@ import {
   type ContextMenuItem,
 } from './CommitContextMenu';
 import { CommitGraphSvg, graphColumnWidth } from './CommitGraphSvg';
+import { useRowWindow } from './useRowWindow';
 import { useCommitHover } from './CommitHoverCard';
 import { fileStatusColor, RefBadges, SyncMark } from './GitBadges';
 
@@ -263,6 +264,10 @@ export const CommitGraphView: React.FC<CommitGraphViewProps> = ({
       (r) => r.kind === 'remote' && branch && r.name.slice(r.name.indexOf('/') + 1) === branch
     )?.name;
   }, [commits, layout.upstreamHash, gitStatus?.branch]);
+  // Only rows in view are rendered (each carries its own graph SVG); the sticky column header
+  // above them is `h-8`.
+  const rowsScrollRef = useRef<HTMLDivElement>(null);
+  const rowWin = useRowWindow({ scrollRef: rowsScrollRef, count: layout.rows.length, rowH: FULL_ROW_H, offsetTop: 32 });
 
   const copyText = useCallback(
     async (text: string, label: string, flashId?: string) => {
@@ -468,9 +473,8 @@ export const CommitGraphView: React.FC<CommitGraphViewProps> = ({
     const next = list[Math.max(0, Math.min(list.length - 1, from + delta))];
     setCompareMode(null);
     setSelectedHash(next);
-    requestAnimationFrame(() =>
-      document.querySelector(`[data-graph-hash="${next}"]`)?.scrollIntoView({ block: 'nearest' })
-    );
+    const nextIdx = layout.rows.findIndex((r) => r.commit?.hash === next);
+    requestAnimationFrame(() => rowWin.scrollToIndex(nextIdx, 'nearest'));
   };
 
   const actionBtn =
@@ -841,6 +845,7 @@ export const CommitGraphView: React.FC<CommitGraphViewProps> = ({
       {/* Commit Rows (column header is sticky inside the scroller so the
           scrollbar never shifts rows out of line with their headings) */}
       <div
+        ref={rowsScrollRef}
         className="flex-1 overflow-y-auto min-h-0 outline-none scroll-pt-8"
         tabIndex={0}
         onKeyDown={(e) => {
@@ -866,7 +871,8 @@ export const CommitGraphView: React.FC<CommitGraphViewProps> = ({
           <div className={`${COL_SHA} shadow-[inset_1px_0_0_var(--border)]`}>Commit</div>
           <div className={COL_ACTIONS} />
         </div>
-        {layout.rows.map((row) => {
+        <div style={{ height: rowWin.padTop }} />
+        {layout.rows.slice(rowWin.start, rowWin.end).map((row) => {
           const c = row.commit;
 
           if (row.kind === 'working-tree') {
@@ -998,6 +1004,7 @@ export const CommitGraphView: React.FC<CommitGraphViewProps> = ({
             </div>
           );
         })}
+        <div style={{ height: rowWin.padBottom }} />
 
         {commits.length === 0 && !loading && (
           <EmptyState

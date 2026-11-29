@@ -70,9 +70,9 @@ pub fn tag_exists(ws: &Path, tag: &str) -> bool {
 
 /// The tag release notes should compare against: the last stable one, unless releasing a prerelease.
 pub fn previous_for<'a>(tags: &'a [Tag], target: Option<&Ver>) -> Option<&'a Tag> {
-    let stable_target = target.map_or(true, |t| !t.is_pre());
+    let stable_target = target.is_none_or(|t| !t.is_pre());
     tags.iter()
-        .filter(|t| target.map_or(true, |x| t.ver < *x))
+        .filter(|t| target.is_none_or(|x| t.ver < *x))
         .find(|t| !stable_target || !t.ver.is_pre())
 }
 

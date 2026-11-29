@@ -238,7 +238,7 @@ pub fn replace_rules(ws: &Path, rules: &[(String, String, bool)], opts: &Replace
             let old_lines: Vec<String> = old_lf.trim_end_matches('\n').split('\n').map(String::from).collect();
             let new_lines: Vec<String> = new_lf.trim_end_matches('\n').split('\n').map(String::from).collect();
             match seek_lines(&doc.lines, &old_lines, 0, false) {
-                Ok(Some((at, level, _))) if matches!(level, MatchLevel::Rstrip | MatchLevel::Trim) => {
+                Ok(Some((at, MatchLevel::Rstrip | MatchLevel::Trim, _))) => {
                     let shift = consistent_shift(&old_lines, &doc.lines[at..at + old_lines.len()]);
                     let shifted: Vec<String> = match &shift {
                         Some(s) => {
