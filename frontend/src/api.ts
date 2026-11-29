@@ -119,6 +119,19 @@ export interface AgentUsageRes {
     primary: RateWindow | null;
     secondary: RateWindow | null;
   } | null;
+  antigravity: {
+    block_tokens: number;
+    block_resets_at: number;
+    day_tokens: number;
+    /** Share of prompt tokens (24h) served from cache, 0..1. */
+    cache_hit: number;
+    ctx_tokens: number;
+    ctx_window: number;
+    /** Unix seconds the latest conversation last changed; 0 when none. */
+    ctx_updated_at: number;
+    model: string;
+    sessions_24h: number;
+  } | null;
 }
 
 export const api = {

@@ -12,6 +12,7 @@ const CTX_RECENT_SECS = 2 * 3600;
 
 type Claude = NonNullable<AgentUsageRes['claude']>;
 type Codex = NonNullable<AgentUsageRes['codex']>;
+type Antigravity = NonNullable<AgentUsageRes['antigravity']>;
 
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
@@ -56,7 +57,15 @@ function windowName(w: RateWindow): string {
   return 'Limit';
 }
 
-/** `claude-opus-5-5` -> `Opus 5.5`, `claude-3-5-sonnet-20241022` -> `Sonnet 3.5`. */
+const EFFORT_LABELS: Record<string, string> = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+};
+
+/** `claude-opus-5-5` -> `Opus 5.5`, `gemini-4-neon-high` -> `Gemini 4 Neon (High)`. */
 export function modelLabel(model: string): string {
   const m = model.toLowerCase();
   const fam = (s: string) => s[0].toUpperCase() + s.slice(1);
@@ -64,6 +73,15 @@ export function modelLabel(model: string): string {
   if (r) return `${fam(r[1])} ${r[2]}${r[3] ? `.${r[3]}` : ''}`;
   r = /claude-(\d+)(?:-(\d))?-(opus|sonnet|haiku)/.exec(m);
   if (r) return `${fam(r[3])} ${r[1]}${r[2] ? `.${r[2]}` : ''}`;
+  const g = /^gemini-(\d+)(?:[.-](\d{1,2}))?(?:-(.+))?$/.exec(m);
+  if (g) {
+    const ver = g[2] ? `${g[1]}.${g[2]}` : g[1];
+    const parts = (g[3] ?? '').split('-').filter((p) => p && p !== 'preview' && p !== 'latest');
+    const tail = parts.length > 0 ? EFFORT_LABELS[parts[parts.length - 1]] : undefined;
+    if (tail) parts.pop();
+    const rest = parts.map(fam).join(' ');
+    return `Gemini ${ver}${rest ? ` ${rest}` : ''}${tail ? ` (${tail})` : ''}`;
+  }
   return model.replace(/\[1m\]$/i, '');
 }
 
@@ -374,6 +392,73 @@ function CodexCard({ c, now }: { c: Codex; now: number }) {
   );
 }
 
+function AntigravityCard({ a, now }: { a: Antigravity; now: number }) {
+  const ctxPct = ctxPercent(a.ctx_tokens, a.ctx_window);
+  const ctxAge = a.ctx_updated_at ? Math.max(0, nowSecs(now) - a.ctx_updated_at) : 0;
+  const model = a.model ? modelLabel(a.model) : '';
+
+  return (
+    <>
+      <CardHeader
+        dot="#4285f4"
+        title="Antigravity"
+        right={
+          model && (
+            <>
+              {model}
+              {a.ctx_window >= 1_000_000 && (
+                <span className="px-1 rounded border border-[var(--border)] text-[10px]">1M</span>
+              )}
+            </>
+          )
+        }
+      />
+      <Section>
+        <Row label="5-hour block · local logs">
+          {a.block_resets_at > nowSecs(now) ? (
+            <>
+              {fmtTokens(a.block_tokens)} tokens
+              <span className="text-[var(--text-dim)]"> · resets in {fmtDuration(a.block_resets_at - nowSecs(now))}</span>
+            </>
+          ) : (
+            <span className="text-[var(--text-dim)]">No active block</span>
+          )}
+        </Row>
+        <p className="text-[12px] leading-relaxed text-[var(--text-dim)]">
+          Totals read from local Antigravity transcripts. Run /usage in Antigravity for plan limits.
+        </p>
+      </Section>
+      {a.ctx_tokens > 0 && (
+        <Section>
+          <MeterRow
+            label="Context window"
+            pct={ctxPct}
+            value={
+              <>
+                {fmtTokens(a.ctx_tokens)} / {fmtTokens(a.ctx_window)}{' '}
+                <span className="text-[var(--text-dim)]">({Math.round(ctxPct)}%)</span>
+              </>
+            }
+            note={
+              a.ctx_updated_at
+                ? `Latest conversation · ${ctxAge < 60 ? 'just now' : `${fmtDuration(ctxAge)} ago`}${
+                    ctxAge > CTX_RECENT_SECS ? ' · idle, may be outdated' : ''
+                  }`
+                : 'Latest conversation'
+            }
+            noteWarn={ctxAge > CTX_RECENT_SECS}
+          />
+        </Section>
+      )}
+      <Section last>
+        <Row label="Last 24h">{fmtTokens(a.day_tokens)} tokens</Row>
+        {a.day_tokens > 0 && <Row label="Prompt cache hits">{Math.round(a.cache_hit * 100)}%</Row>}
+        {a.sessions_24h > 0 && <Row label="Conversations">{a.sessions_24h}</Row>}
+      </Section>
+    </>
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Inline chips
 
@@ -500,11 +585,40 @@ function CodexInline({ c }: { c: Codex }) {
   );
 }
 
+function AntigravityInline({ a, now }: { a: Antigravity; now: number }) {
+  const ctxPct = ctxPercent(a.ctx_tokens, a.ctx_window);
+  const ctxRecent = a.ctx_tokens > 0 && a.ctx_updated_at > 0 && nowSecs(now) - a.ctx_updated_at <= CTX_RECENT_SECS;
+
+  return (
+    <>
+      {ctxRecent && (
+        <span className="flex items-center gap-1.5">
+          <Tag>ctx</Tag>
+          <Meter pct={ctxPct} />
+          <Pct pct={ctxPct} />
+        </span>
+      )}
+      {a.block_resets_at > nowSecs(now) ? (
+        <span className="flex items-center gap-1.5">
+          <Tag>5h</Tag>
+          {fmtTokens(a.block_tokens)}
+          <Sep />
+          <span>↻ {fmtDuration(a.block_resets_at - nowSecs(now))}</span>
+        </span>
+      ) : (
+        <span>
+          {fmtTokens(a.day_tokens)} <Tag>today</Tag>
+        </span>
+      )}
+    </>
+  );
+}
+
 /** Per-agent usage in the status bar; click a chip for the detail card. */
 export const AgentUsage: React.FC = () => {
   const [usage, setUsage] = useState<AgentUsageRes | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [open, setOpen] = useState<{ which: 'claude' | 'codex'; el: HTMLElement } | null>(null);
+  const [open, setOpen] = useState<{ which: 'antigravity' | 'claude' | 'codex'; el: HTMLElement } | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -539,13 +653,24 @@ export const AgentUsage: React.FC = () => {
 
   const close = React.useCallback(() => setOpen(null), []);
 
-  if (!usage || (!usage.claude && !usage.codex)) return null;
-  const { claude, codex } = usage;
-  const toggle = (which: 'claude' | 'codex') => (el: HTMLElement) =>
+  if (!usage || (!usage.claude && !usage.codex && !usage.antigravity)) return null;
+  const { claude, codex, antigravity } = usage;
+  const toggle = (which: 'antigravity' | 'claude' | 'codex') => (el: HTMLElement) =>
     setOpen((cur) => (cur?.which === which ? null : { which, el }));
 
   return (
     <div className="sb-group flex items-center gap-0.5 min-w-0">
+      {antigravity && (
+        <Chip
+          name="Antigravity"
+          dot="#4285f4"
+          label="Antigravity usage"
+          open={open?.which === 'antigravity'}
+          onToggle={toggle('antigravity')}
+        >
+          <AntigravityInline a={antigravity} now={now} />
+        </Chip>
+      )}
       {claude && (
         <Chip
           name="Claude"
@@ -561,6 +686,11 @@ export const AgentUsage: React.FC = () => {
         <Chip name="Codex" dot="#10a37f" label="Codex usage" open={open?.which === 'codex'} onToggle={toggle('codex')}>
           <CodexInline c={codex} />
         </Chip>
+      )}
+      {open?.which === 'antigravity' && antigravity && (
+        <Popover anchor={open.el} onClose={close}>
+          <AntigravityCard a={antigravity} now={now} />
+        </Popover>
       )}
       {open?.which === 'claude' && claude && (
         <Popover anchor={open.el} onClose={close}>

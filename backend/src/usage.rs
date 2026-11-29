@@ -1,5 +1,6 @@
 //! Agent usage for the status bar, read from the session logs the CLIs already write
-//! (`~/.claude/projects/<workspace>/*.jsonl`, `~/.codex/sessions/YYYY/MM/DD/*.jsonl`).
+//! (`~/.claude/projects/<workspace>/*.jsonl`, `~/.codex/sessions/YYYY/MM/DD/*.jsonl`,
+//! `~/.gemini/antigravity*/brain/<id>/.system_generated/logs/transcript.jsonl`).
 //! That covers agents run in the terminal as well as in the chat panel, with no extra wiring.
 //!
 //! Claude's real plan limits (5-hour session and weekly %) are not in the logs. When Claude Code
@@ -86,9 +87,30 @@ pub struct CodexUsage {
 }
 
 #[derive(Clone, Serialize, Default)]
+pub struct AntigravityUsage {
+    /// Tokens (fresh input + output) in the current 5-hour block.
+    pub block_tokens: u64,
+    /// When the current block ends (unix seconds); 0 when no block is active.
+    pub block_resets_at: u64,
+    /// Tokens used in the last 24 hours.
+    pub day_tokens: u64,
+    /// Share of prompt tokens (last 24h) served from the prompt cache, 0..1.
+    pub cache_hit: f64,
+    /// Tokens held in the latest conversation's context, and its window size.
+    pub ctx_tokens: u64,
+    pub ctx_window: u64,
+    /// When that conversation last changed (unix seconds); 0 when there is none.
+    pub ctx_updated_at: u64,
+    pub model: String,
+    /// Active conversations seen in the last 24 hours.
+    pub sessions_24h: u64,
+}
+
+#[derive(Clone, Serialize, Default)]
 pub struct UsageRes {
     pub claude: Option<ClaudeUsage>,
     pub codex: Option<CodexUsage>,
+    pub antigravity: Option<AntigravityUsage>,
 }
 
 static CACHE: Mutex<Option<(Instant, PathBuf, UsageRes)>> = Mutex::new(None);
@@ -213,15 +235,32 @@ fn parse_quota(v: &Value) -> Option<ClaudeQuota> {
     (q.five_hour.is_some() || q.seven_day.is_some()).then_some(q)
 }
 
+fn antigravity_brain_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(custom) = std::env::var_os("ANTIGRAVITY_DATA_DIR") {
+        dirs.push(PathBuf::from(custom).join("brain"));
+    }
+    let gemini = home.join(".gemini");
+    for name in ["antigravity-cli", "antigravity", "antigravity-ide"] {
+        let p = gemini.join(name).join("brain");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
 fn collect(ws: &Path) -> UsageRes {
     let Some(home) = home_dir() else {
         return UsageRes::default();
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let claude_root = claude_config_dir().unwrap_or_else(|| home.join(".claude")).join("projects");
+    let agy_dirs = antigravity_brain_dirs(&home);
     UsageRes {
         claude: claude_usage(&claude_root, ws, now),
         codex: codex_usage(&home.join(".codex").join("sessions"), ws, now),
+        antigravity: antigravity_usage(&agy_dirs, now),
     }
 }
 
@@ -303,9 +342,25 @@ struct CodexFile {
     limits: Option<(Option<RateWindow>, Option<RateWindow>)>,
 }
 
+/// What one Antigravity transcript has contributed so far.
+#[derive(Default)]
+struct AntigravityFile {
+    offset: u64,
+    /// True once a `USER_EXPLICIT` input line is seen (distinguishes user conversations from subagents).
+    user_conv: bool,
+    /// Steps keyed by `step_index` so updates to a step replace rather than double-count.
+    by_step: HashMap<u64, Msg>,
+    anon: Vec<Msg>,
+    /// Latest `(timestamp, ctx tokens, model)`.
+    last_ctx: Option<(u64, u64, String)>,
+    /// Largest context seen in this conversation.
+    max_ctx: u64,
+}
+
 type FileCache<T> = Mutex<Option<HashMap<PathBuf, T>>>;
 static CLAUDE_FILES: FileCache<ClaudeFile> = Mutex::new(None);
 static CODEX_FILES: FileCache<CodexFile> = Mutex::new(None);
+static ANTIGRAVITY_FILES: FileCache<AntigravityFile> = Mutex::new(None);
 
 fn lock_files<T>(m: &'static FileCache<T>) -> MutexGuard<'static, Option<HashMap<PathBuf, T>>> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -645,6 +700,171 @@ fn codex_usage(root: &Path, ws: &Path, now: u64) -> Option<CodexUsage> {
     seen.then_some(out)
 }
 
+#[derive(Deserialize)]
+struct AntigravityLine<'a> {
+    #[serde(default)]
+    step_index: Option<u64>,
+    #[serde(borrow, default)]
+    source: Option<Cow<'a, str>>,
+    #[serde(rename = "type", borrow, default)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    created_at: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+}
+
+fn antigravity_line(st: &mut AntigravityFile, line: &[u8]) {
+    let has_planner = contains(line, b"\"PLANNER_RESPONSE\"");
+    if !st.user_conv && contains(line, b"\"USER_EXPLICIT\"") {
+        if let Ok(v) = serde_json::from_slice::<AntigravityLine>(line) {
+            if v.source.as_deref() == Some("USER_EXPLICIT") {
+                st.user_conv = true;
+            }
+        }
+        if !has_planner {
+            return;
+        }
+    } else if !has_planner {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<AntigravityLine>(line) else { return };
+    if v.kind.as_deref() != Some("PLANNER_RESPONSE") {
+        return;
+    }
+    let inp = v.input_tokens.unwrap_or(0);
+    let cache = v.cache_read_tokens.unwrap_or(0);
+    let out = v.output_tokens.unwrap_or(0);
+    let ctx = inp + cache;
+    let billed = inp + out;
+    if ctx == 0 && billed == 0 {
+        return;
+    }
+    let ts = v.created_at.as_deref().and_then(parse_iso).unwrap_or(0);
+    let m = Msg { ts, billed, mine: true, input: ctx, cache_read: cache };
+    match v.step_index {
+        Some(idx) => {
+            st.by_step.insert(idx, m);
+        }
+        None => st.anon.push(m),
+    }
+    let model = match v.model.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => st.last_ctx.as_ref().map(|(_, _, prev)| prev.clone()).unwrap_or_default(),
+    };
+    st.max_ctx = st.max_ctx.max(ctx);
+    st.last_ctx = Some((ts, ctx, model));
+}
+
+fn antigravity_ctx_window(model: &str, max_ctx: u64) -> u64 {
+    let m = model.to_lowercase();
+    if m.contains("claude") {
+        if m.contains("[1m]") || max_ctx > 200_000 { 1_000_000 } else { 200_000 }
+    } else if max_ctx > 1_000_000 {
+        2_000_000
+    } else {
+        1_000_000
+    }
+}
+
+/// Only the canonical `<brain>/<id>/.system_generated/logs/transcript.jsonl` files, avoiding
+/// `transcript_full.jsonl` and `chunks/*.jsonl` so turns are never double-counted.
+fn recent_antigravity_transcripts(brain_dirs: &[PathBuf], now: u64, max_age: u64) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
+    for brain in brain_dirs {
+        let Ok(rd) = std::fs::read_dir(brain) else { continue };
+        for entry in rd.flatten() {
+            let transcript = entry.path().join(".system_generated").join("logs").join("transcript.jsonl");
+            let Ok(meta) = std::fs::metadata(&transcript) else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let m = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if now.saturating_sub(m) <= max_age {
+                out.push((transcript, m));
+            }
+        }
+    }
+    out
+}
+
+fn antigravity_usage(brain_dirs: &[PathBuf], now: u64) -> Option<AntigravityUsage> {
+    let files = recent_antigravity_transcripts(brain_dirs, now, DAY_SECS);
+    let mut msgs: Vec<Msg> = Vec::new();
+    let mut latest_user: Option<(u64, u64, u64, String)> = None; // (at, ctx, max_ctx, model)
+    let mut latest_any: Option<(u64, u64, u64, String)> = None;
+    let mut sessions_24h = 0u64;
+    let mut guard = lock_files(&ANTIGRAVITY_FILES);
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let mut live = HashSet::new();
+    for (file, mtime) in files {
+        let st = cache.entry(file.clone()).or_default();
+        refresh(st, |s| &mut s.offset, &file, antigravity_line);
+        let before = msgs.len();
+        msgs.extend(st.by_step.values().copied());
+        msgs.extend(st.anon.iter().copied());
+        let has_recent = msgs[before..].iter().any(|m| now.saturating_sub(m.ts) <= DAY_SECS);
+        if has_recent {
+            sessions_24h += 1;
+        }
+        if let Some((ts, ctx, model)) = &st.last_ctx {
+            let at = if *ts > 0 { *ts } else { mtime };
+            let candidate = (at, *ctx, st.max_ctx, model.clone());
+            if st.user_conv && latest_user.as_ref().is_none_or(|(prev, _, _, _)| at > *prev) {
+                latest_user = Some(candidate.clone());
+            }
+            if latest_any.as_ref().is_none_or(|(prev, _, _, _)| at > *prev) {
+                latest_any = Some(candidate);
+            }
+        }
+        live.insert(file);
+    }
+    prune(cache, &live);
+    drop(guard);
+    if msgs.is_empty() {
+        return None;
+    }
+    msgs.sort_by_key(|m| m.ts);
+    let mut block_start = 0u64;
+    let mut block_tokens = 0u64;
+    for m in &msgs {
+        if block_start == 0 || m.ts >= block_start + BLOCK_SECS {
+            block_start = m.ts - m.ts % 3600;
+            block_tokens = 0;
+        }
+        block_tokens += m.billed;
+    }
+    let active = block_start != 0 && now < block_start + BLOCK_SECS;
+    let today = || msgs.iter().filter(|m| now.saturating_sub(m.ts) <= DAY_SECS);
+    let day_tokens = today().map(|m| m.billed).sum();
+    let (input, cached) = today().fold((0u64, 0u64), |(i, c), m| (i + m.input, c + m.cache_read));
+    let cache_hit = if input > 0 { cached as f64 / input as f64 } else { 0.0 };
+    let (ctx_updated_at, ctx_tokens, max_ctx, model) = latest_user.or(latest_any).unwrap_or_default();
+    let ctx_window = antigravity_ctx_window(&model, max_ctx.max(ctx_tokens));
+    Some(AntigravityUsage {
+        block_tokens: if active { block_tokens } else { 0 },
+        block_resets_at: if active { block_start + BLOCK_SECS } else { 0 },
+        day_tokens,
+        cache_hit,
+        ctx_tokens,
+        ctx_window,
+        ctx_updated_at,
+        model,
+        sessions_24h,
+    })
+}
+
 /// `2026-11-28T12:54:00.123Z` / `2026-11-28T12:54:00.123456+05:30` -> unix seconds.
 fn parse_iso(s: &str) -> Option<u64> {
     let b = s.as_bytes();
@@ -758,6 +978,73 @@ mod tests {
         std::fs::write(&path, format!("{}\n", line("c", 1))).unwrap();
         refresh(&mut st, |s| &mut s.offset, &path, claude_line);
         assert_eq!(st.by_id.keys().collect::<Vec<_>>(), vec!["c"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Civil-from-days (Howard Hinnant) so test transcripts always carry timestamps near wall time.
+    fn fmt_iso(secs: u64) -> String {
+        let z = (secs / 86400) as i64 + 719468;
+        let era = z.div_euclid(146097);
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        let rem = secs % 86400;
+        format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
+    }
+
+    #[test]
+    fn parses_antigravity_transcripts() {
+        let dir = std::env::temp_dir().join(format!("vireo-agy-usage-{}", uuid::Uuid::new_v4()));
+        let main_logs = dir.join("conv-main").join(".system_generated").join("logs");
+        let sub_logs = dir.join("conv-sub").join(".system_generated").join("logs");
+        let chunks = main_logs.join("chunks").join("transcript");
+        std::fs::create_dir_all(&chunks).unwrap();
+        std::fs::create_dir_all(&sub_logs).unwrap();
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let ts1 = fmt_iso(now - 120);
+        let ts2 = fmt_iso(now - 60);
+        let ts3 = fmt_iso(now - 10);
+
+        let main_jsonl = format!(
+            concat!(
+                r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"{ts1}","content":"hi"}}"#, "\n",
+                r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"{ts1}","model":"gemini-4-neon-high","input_tokens":10000,"cache_read_tokens":0,"output_tokens":200}}"#, "\n",
+                r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","created_at":"{ts2}","content":"mentions \"PLANNER_RESPONSE\" and \"input_tokens\""}}"#, "\n",
+                r#"{{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"{ts2}","model":"gemini-4-neon-high","input_tokens":2000,"cache_read_tokens":10000,"output_tokens":300}}"#, "\n",
+            ),
+            ts1 = ts1,
+            ts2 = ts2,
+        );
+        std::fs::write(main_logs.join("transcript.jsonl"), &main_jsonl).unwrap();
+        // Duplicate files that must be ignored.
+        std::fs::write(main_logs.join("transcript_full.jsonl"), &main_jsonl).unwrap();
+        std::fs::write(chunks.join("00000000.jsonl"), &main_jsonl).unwrap();
+
+        // A newer subagent transcript without USER_EXPLICIT should count toward tokens,
+        // while the context bar stays pinned to the interactive conversation.
+        let sub_jsonl = format!(
+            r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"{ts3}","model":"gemini-3-flash","input_tokens":1000,"cache_read_tokens":0,"output_tokens":100}}"#,
+        );
+        std::fs::write(sub_logs.join("transcript.jsonl"), format!("{sub_jsonl}\n")).unwrap();
+
+        let u = antigravity_usage(&[dir.clone()], now).unwrap();
+        assert_eq!(u.day_tokens, 13_600);
+        assert_eq!(u.block_tokens, 13_600);
+        assert!(u.block_resets_at > now);
+        assert_eq!(u.ctx_tokens, 12_000);
+        assert_eq!(u.ctx_window, 1_000_000);
+        assert_eq!(u.model, "gemini-4-neon-high");
+        assert_eq!(u.sessions_24h, 2);
+        // cache_read = 10_000 out of total prompt tokens (10_000 + 12_000 + 1_000 = 23_000)
+        assert!((u.cache_hit - (10_000.0 / 23_000.0)).abs() < 1e-6);
+        assert_eq!(antigravity_ctx_window("claude-opus-5-5", 12_000), 200_000);
+        assert_eq!(antigravity_ctx_window("claude-opus-5-5", 250_000), 1_000_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
