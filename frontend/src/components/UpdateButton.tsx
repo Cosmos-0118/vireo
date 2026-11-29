@@ -145,46 +145,49 @@ export const UpdateButton: React.FC<{ onToast: (msg: string, isError?: boolean) 
           role="dialog"
           aria-label="Update available"
           style={{ left: pos.left, bottom: pos.bottom }}
-          className="fixed z-[1000] w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[0_12px_32px_-8px_rgba(0,0,0,0.6),0_2px_6px_rgba(0,0,0,0.35)] p-3.5 text-[13px]"
+          className="fixed z-[1000] w-64 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[0_12px_32px_-8px_rgba(0,0,0,0.6),0_2px_6px_rgba(0,0,0,0.35)] p-3 text-[12px] select-none"
         >
-          <div className="font-medium">Update available</div>
-          <div className="mt-1 text-[var(--text-muted)] leading-snug">
-            Vireo {info.latest} is out. You have {info.current}.
+          <div className="flex items-center gap-2.5">
+            <span className="w-7 h-7 shrink-0 rounded-lg flex items-center justify-center bg-[color-mix(in_srgb,var(--accent)_18%,transparent)] text-[var(--accent)]">
+              <CircleArrowDown size={15} />
+            </span>
+            <div className="min-w-0 flex-1 leading-tight">
+              <div className="text-[13px] font-medium truncate">Update available</div>
+              <div className="mt-0.5 text-[var(--text-muted)] tabular-nums truncate">
+                {info.current} <span aria-hidden>→</span> {info.latest}
+              </div>
+            </div>
+            <button
+              onClick={() => void openUrl(info.release_url)}
+              className="w-6 h-6 shrink-0 flex items-center justify-center rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+              title="Release notes"
+              aria-label="Release notes"
+            >
+              <ExternalLink size={13} />
+            </button>
           </div>
+
           {phase === 'installing' ? (
-            <div className="mt-3 flex items-center gap-2 text-[var(--text-muted)]">
-              <LoaderCircle size={14} className="animate-spin shrink-0" />
-              Downloading and verifying. Vireo restarts when it&apos;s ready.
+            <div className="mt-3 h-7 flex items-center gap-2 text-[var(--text-muted)] whitespace-nowrap">
+              <LoaderCircle size={13} className="animate-spin shrink-0" />
+              Downloading update…
             </div>
           ) : (
-            <>
-              {info.can_install && (
-                <div className="mt-1 text-[var(--text-muted)] leading-snug">
-                  Vireo closes and reopens; save open edits first.
-                </div>
-              )}
-              <div className="mt-3 flex items-center gap-2">
-                <button
-                  onClick={() => void install()}
-                  className="px-3 py-1.5 rounded-md bg-[var(--accent)] text-[var(--accent-fg)] font-medium cursor-pointer hover:opacity-90 transition-opacity"
-                >
-                  {info.can_install ? 'Restart to update' : 'Download'}
-                </button>
-                <button
-                  onClick={() => setOpen(false)}
-                  className="px-3 py-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-                >
-                  Later
-                </button>
-                <button
-                  onClick={() => void openUrl(info.release_url)}
-                  className="ml-auto inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                  title="Open the release notes on GitHub"
-                >
-                  Notes <ExternalLink size={12} />
-                </button>
-              </div>
-            </>
+            <div className="mt-3 flex items-center justify-end gap-1.5">
+              <button
+                onClick={() => setOpen(false)}
+                className="h-7 px-2.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors whitespace-nowrap"
+              >
+                Later
+              </button>
+              <button
+                onClick={() => void install()}
+                className="h-7 px-3 rounded-md bg-[var(--accent)] text-[var(--accent-fg)] font-medium cursor-pointer hover:opacity-90 transition-opacity whitespace-nowrap"
+                title={info.can_install ? 'Vireo closes and reopens. Save open edits first.' : 'Open the release page'}
+              >
+                {info.can_install ? 'Restart to update' : 'Download'}
+              </button>
+            </div>
           )}
         </div>
       )}

@@ -103,8 +103,23 @@ fn can_install(state: &AppState, rel: &GhRelease, version: &str) -> bool {
         && rel.asset(SUMS_FILE).is_some()
 }
 
+/// GitHub's API for this repo. `VIREO_UPDATE_API` points it at a local mock for testing the
+/// update flow end to end; only loopback URLs are honoured.
+fn api_base() -> String {
+    match std::env::var("VIREO_UPDATE_API") {
+        Ok(u) if u.starts_with("http://127.0.0.1:") || u.starts_with("http://localhost:") => {
+            u.trim_end_matches('/').to_string()
+        }
+        _ => format!("https://api.github.com/repos/{REPO}"),
+    }
+}
+
 async fn fetch_latest() -> Result<GhRelease, ApiErr> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    fetch_latest_from(&api_base()).await
+}
+
+async fn fetch_latest_from(base: &str) -> Result<GhRelease, ApiErr> {
+    let url = format!("{base}/releases/latest");
     let res = client(Duration::from_secs(20))?
         .get(url)
         .header("Accept", "application/vnd.github+json")
@@ -197,7 +212,33 @@ async fn install_inner(state: &AppState) -> Result<(), ApiErr> {
             "This copy of Vireo can't update itself; download the update from the release page.".into(),
         ));
     }
-    let name = setup_name(&version);
+    let exe = fetch_verified_setup(&rel, &version, &std::env::temp_dir().join("vireo-update")).await?;
+    launch_setup(&exe).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Let this response reach the page, then quit so Setup can replace the files. Exiting via
+    // Tauri runs the normal shutdown (shells and agent CLIs stop cleanly).
+    let win = state.main_window.get().cloned();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        match win {
+            Some(w) => {
+                use tauri::Manager;
+                w.app_handle().exit(0);
+            }
+            None => std::process::exit(0),
+        }
+    });
+    Ok(())
+}
+
+/// Downloads the release's Setup into `dir` and checks it against `SHA256SUMS.txt`. Returns
+/// the verified file; a mismatch leaves nothing runnable behind.
+async fn fetch_verified_setup(
+    rel: &GhRelease,
+    version: &str,
+    dir: &std::path::Path,
+) -> Result<std::path::PathBuf, ApiErr> {
+    let name = setup_name(version);
     let (Some(setup), Some(sums)) = (rel.asset(&name), rel.asset(SUMS_FILE)) else {
         return Err(bad_gateway("The release is missing its installer or checksums."));
     };
@@ -215,9 +256,8 @@ async fn install_inner(state: &AppState) -> Result<(), ApiErr> {
     let expected = expected_hash(&sums_text, &name)
         .ok_or_else(|| bad_gateway(format!("{SUMS_FILE} has no entry for {name}.")))?;
 
-    let dir = std::env::temp_dir().join("vireo-update");
     let io_err = |e: std::io::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    tokio::fs::create_dir_all(&dir).await.map_err(io_err)?;
+    tokio::fs::create_dir_all(dir).await.map_err(io_err)?;
     let part = dir.join(format!("{name}.part"));
     let exe = dir.join(&name);
     let actual = download(&http, &setup.browser_download_url, &part).await?;
@@ -227,23 +267,7 @@ async fn install_inner(state: &AppState) -> Result<(), ApiErr> {
     }
     let _ = tokio::fs::remove_file(&exe).await;
     tokio::fs::rename(&part, &exe).await.map_err(io_err)?;
-
-    launch_setup(&exe).map_err(io_err)?;
-
-    // Let this response reach the page, then quit so Setup can replace the files. Exiting via
-    // Tauri runs the normal shutdown (shells and agent CLIs stop cleanly).
-    let win = state.main_window.get().cloned();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        match win {
-            Some(w) => {
-                use tauri::Manager;
-                w.app_handle().exit(0);
-            }
-            None => std::process::exit(0),
-        }
-    });
-    Ok(())
+    Ok(exe)
 }
 
 #[cfg(windows)]
@@ -296,5 +320,81 @@ mod tests {
         let star = format!("{}  *artifacts/Vireo-Setup-0.18.0.exe\n", h.to_uppercase());
         assert_eq!(expected_hash(&star, "Vireo-Setup-0.18.0.exe"), Some(h));
         assert_eq!(expected_hash(&sums, "Vireo-Setup-9.9.9.exe"), None);
+    }
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A local stand-in for GitHub: the release JSON, its checksum file and a fake installer.
+    async fn mock_github(setup: &'static [u8], sums: String) -> String {
+        use axum::{routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let release = serde_json::json!({
+            "tag_name": "v99.0.0",
+            "html_url": format!("{base}/release"),
+            "assets": [
+                { "name": "Vireo-Setup-99.0.0.exe", "browser_download_url": format!("{base}/setup.exe") },
+                { "name": "SHA256SUMS.txt", "browser_download_url": format!("{base}/sums") },
+            ],
+        });
+        let app = Router::new()
+            .route(
+                "/releases/latest",
+                get(move || {
+                    let r = release.clone();
+                    async move { axum::Json(r) }
+                }),
+            )
+            .route("/setup.exe", get(move || async move { setup }))
+            .route(
+                "/sums",
+                get(move || {
+                    let s = sums.clone();
+                    async move { s }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    fn scratch_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("vireo-update-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn downloads_and_verifies_setup() {
+        const SETUP: &[u8] = b"MZ fake installer bytes";
+        let base = mock_github(SETUP, format!("{}  Vireo-Setup-99.0.0.exe\n", sha_hex(SETUP))).await;
+        let rel = fetch_latest_from(&base).await.unwrap();
+        assert!(is_newer(&rel.tag_name, CURRENT));
+
+        let dir = scratch_dir();
+        let exe = fetch_verified_setup(&rel, "99.0.0", &dir).await.unwrap();
+        assert_eq!(exe.file_name().unwrap(), "Vireo-Setup-99.0.0.exe");
+        assert_eq!(std::fs::read(&exe).unwrap(), SETUP);
+        assert!(!dir.join("Vireo-Setup-99.0.0.exe.part").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_installer_with_wrong_checksum() {
+        let base = mock_github(b"tampered", format!("{}  Vireo-Setup-99.0.0.exe\n", "0".repeat(64))).await;
+        let rel = fetch_latest_from(&base).await.unwrap();
+        let dir = scratch_dir();
+        let err = fetch_verified_setup(&rel, "99.0.0", &dir).await.unwrap_err();
+        assert!(err.1.contains("checksum"), "{}", err.1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing left behind");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_release_without_checksum_entry() {
+        let base = mock_github(b"x", format!("{}  Vireo-0.1.0-win-x64.zip\n", "a".repeat(64))).await;
+        let rel = fetch_latest_from(&base).await.unwrap();
+        let err = fetch_verified_setup(&rel, "99.0.0", &scratch_dir()).await.unwrap_err();
+        assert!(err.1.contains("no entry"), "{}", err.1);
     }
 }
