@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api, type AgentUsageRes, type QuotaWindow, type RateWindow } from '../api';
+import { api, type AgentUsageRes, type AgyQuotaGroup, type QuotaWindow, type RateWindow } from '../api';
 
 const POLL_MS = 15_000;
 const FIVE_HOURS = 5 * 3600;
@@ -225,28 +225,125 @@ const Row: React.FC<{ label: string; children: React.ReactNode }> = ({ label, ch
   </div>
 );
 
-const QUOTA_NOTE: Record<Exclude<Claude['quota_status'], 'ok'>, string> = {
+function fmtAgo(at: number, now: number): string {
+  const s = Math.max(0, nowSecs(now) - at);
+  return s < 60 ? 'just now' : `${fmtDuration(s)} ago`;
+}
+
+const Note: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <p className="text-[12px] leading-relaxed text-[var(--text-dim)]">{children}</p>
+);
+
+/** Value column of a limit meter: percent and when it resets. */
+const LimitValue: React.FC<{ w: QuotaWindow; now: number; windowSecs: number }> = ({ w, now, windowSecs }) => (
+  <>
+    <Pct pct={w.used_percent} />
+    {w.resets_at > nowSecs(now) && (
+      <span className="text-[var(--text-dim)]"> · {fmtResetLong(w.resets_at, now, windowSecs)}</span>
+    )}
+  </>
+);
+
+/** 5-hour and weekly meters for a card. */
+function LimitRows({
+  five,
+  week,
+  now,
+  fiveNote = [],
+  weekNote = [],
+}: {
+  five?: QuotaWindow | null;
+  week?: QuotaWindow | null;
+  now: number;
+  fiveNote?: (string | false | null | undefined)[];
+  weekNote?: (string | false | null | undefined)[];
+}) {
+  const fivePace = five ? pace(five, FIVE_HOURS, now) : null;
+  const weekPace = week ? pace(week, SEVEN_DAYS, now) : null;
+  return (
+    <>
+      {five && (
+        <MeterRow
+          label="5-hour session"
+          pct={five.used_percent}
+          value={<LimitValue w={five} now={now} windowSecs={FIVE_HOURS} />}
+          note={[fivePace?.text, ...fiveNote].filter(Boolean).join(' · ')}
+          noteWarn={fivePace?.warn}
+        />
+      )}
+      {week && (
+        <MeterRow
+          label="Weekly"
+          pct={week.used_percent}
+          value={<LimitValue w={week} now={now} windowSecs={SEVEN_DAYS} />}
+          note={[weekPace?.warn ? weekPace.text : '', ...weekNote].filter(Boolean).join(' · ')}
+          noteWarn={weekPace?.warn}
+        />
+      )}
+    </>
+  );
+}
+
+/** Context-window meter for a card. */
+function ContextSection({ tokens, window, updatedAt, now, where }: {
+  tokens: number;
+  window: number;
+  updatedAt: number;
+  now: number;
+  where: string;
+}) {
+  const pct = ctxPercent(tokens, window);
+  const age = updatedAt ? Math.max(0, nowSecs(now) - updatedAt) : 0;
+  return (
+    <Section>
+      <MeterRow
+        label="Context window"
+        pct={pct}
+        value={
+          <>
+            {fmtTokens(tokens)} / {fmtTokens(window)}{' '}
+            <span className="text-[var(--text-dim)]">({Math.round(pct)}%)</span>
+          </>
+        }
+        note={
+          updatedAt
+            ? `${where} · ${fmtAgo(updatedAt, now)}${age > CTX_RECENT_SECS ? ' · idle, may be outdated' : ''}`
+            : where
+        }
+        noteWarn={age > CTX_RECENT_SECS}
+      />
+    </Section>
+  );
+}
+
+/** Why the limits shown are not fresh, when the latest read failed but an earlier one is kept. */
+const CLAUDE_STALE: Record<Exclude<Claude['quota_status'], 'ok'>, string> = {
+  rate_limited: "Claude's usage service is rate-limiting; retrying shortly",
+  expired: "Claude Code's sign-in has expired; refreshes the next time Claude Code runs",
+  no_credentials: 'Claude Code is signed out',
+  error: "Couldn't reach Claude's usage service; retrying",
+};
+
+/** Shown instead of limits when there has been no good read at all. */
+const CLAUDE_NONE: Record<Exclude<Claude['quota_status'], 'ok'>, string> = {
   no_credentials:
     'Plan limits appear when Claude Code is signed in with a Claude subscription. Showing totals from local session logs.',
   expired:
     "Claude Code's sign-in has expired; limits return the next time Claude Code runs. Showing totals from local session logs.",
-  error: "Couldn't reach Claude's usage service. Showing totals from local session logs.",
+  rate_limited:
+    "Claude's usage service is rate-limiting; limits appear on the next successful read. Showing totals from local session logs.",
+  error: "Couldn't reach Claude's usage service; retrying. Showing totals from local session logs.",
 };
 
 function ClaudeCard({ c, now }: { c: Claude; now: number }) {
   const q = c.quota;
-  const ctxPct = ctxPercent(c.ctx_tokens, c.ctx_window);
-  const ctxAge = c.ctx_updated_at ? Math.max(0, nowSecs(now) - c.ctx_updated_at) : 0;
   const model = c.model ? modelLabel(c.model) : '';
   const plan = c.plan ? c.plan[0].toUpperCase() + c.plan.slice(1) : '';
-  const five = q?.five_hour;
-  const week = q?.seven_day;
-  const fivePace = five ? pace(five, FIVE_HOURS, now) : null;
-  const weekPace = week ? pace(week, SEVEN_DAYS, now) : null;
   const split = [
     q?.seven_day_sonnet && `Sonnet ${Math.round(q.seven_day_sonnet.used_percent)}%`,
     q?.seven_day_opus && `Opus ${Math.round(q.seven_day_opus.used_percent)}%`,
-  ].filter(Boolean);
+  ];
+  const status = c.quota_status === 'ok' ? null : (c.quota_status ?? 'error');
 
   return (
     <>
@@ -264,41 +361,25 @@ function ClaudeCard({ c, now }: { c: Claude; now: number }) {
           )
         }
       />
-      {q ? (
+      {q && (q.five_hour || q.seven_day) ? (
         <Section>
-          {five && (
-            <MeterRow
-              label="5-hour session"
-              pct={five.used_percent}
-              value={
-                <>
-                  <Pct pct={five.used_percent} />
-                  {five.resets_at > 0 && <span className="text-[var(--text-dim)]"> · {fmtResetLong(five.resets_at, now, FIVE_HOURS)}</span>}
-                </>
-              }
-              note={[fivePace?.text, c.block_tokens > 0 && `${fmtTokens(c.block_tokens)} tokens`].filter(Boolean).join(' · ')}
-              noteWarn={fivePace?.warn}
-            />
-          )}
-          {week && (
-            <MeterRow
-              label="Weekly"
-              pct={week.used_percent}
-              value={
-                <>
-                  <Pct pct={week.used_percent} />
-                  {week.resets_at > 0 && <span className="text-[var(--text-dim)]"> · {fmtResetLong(week.resets_at, now, SEVEN_DAYS)}</span>}
-                </>
-              }
-              note={[weekPace?.warn ? weekPace.text : '', ...split].filter(Boolean).join(' · ')}
-              noteWarn={weekPace?.warn}
-            />
+          <LimitRows
+            five={q.five_hour}
+            week={q.seven_day}
+            now={now}
+            fiveNote={[c.block_tokens > 0 && `${fmtTokens(c.block_tokens)} tokens`]}
+            weekNote={split}
+          />
+          {status && c.quota_updated_at > 0 && (
+            <Note>
+              Updated {fmtAgo(c.quota_updated_at, now)} · {CLAUDE_STALE[status] ?? CLAUDE_STALE.error}
+            </Note>
           )}
         </Section>
       ) : (
         <Section>
           <Row label="5-hour block · local logs">
-            {c.block_resets_at > 0 ? (
+            {c.block_resets_at > nowSecs(now) ? (
               <>
                 {fmtTokens(c.block_tokens)} tokens
                 <span className="text-[var(--text-dim)]"> · resets in {fmtDuration(c.block_resets_at - nowSecs(now))}</span>
@@ -307,32 +388,17 @@ function ClaudeCard({ c, now }: { c: Claude; now: number }) {
               <span className="text-[var(--text-dim)]">No active block</span>
             )}
           </Row>
-          <p className="text-[12px] leading-relaxed text-[var(--text-dim)]">
-            {QUOTA_NOTE[c.quota_status === 'ok' ? 'error' : c.quota_status] ?? QUOTA_NOTE.error}
-          </p>
+          <Note>{CLAUDE_NONE[status ?? 'error'] ?? CLAUDE_NONE.error}</Note>
         </Section>
       )}
       {c.ctx_tokens > 0 && (
-        <Section>
-          <MeterRow
-            label="Context window"
-            pct={ctxPct}
-            value={
-              <>
-                {fmtTokens(c.ctx_tokens)} / {fmtTokens(c.ctx_window)}{' '}
-                <span className="text-[var(--text-dim)]">({Math.round(ctxPct)}%)</span>
-              </>
-            }
-            note={
-              c.ctx_updated_at
-                ? `Latest conversation here · ${ctxAge < 60 ? 'just now' : `${fmtDuration(ctxAge)} ago`}${
-                    ctxAge > CTX_RECENT_SECS ? ' · idle, may be outdated' : ''
-                  }`
-                : 'Latest conversation here'
-            }
-            noteWarn={ctxAge > CTX_RECENT_SECS}
-          />
-        </Section>
+        <ContextSection
+          tokens={c.ctx_tokens}
+          window={c.ctx_window}
+          updatedAt={c.ctx_updated_at}
+          now={now}
+          where="Latest conversation here"
+        />
       )}
       <Section last>
         <Row label="Last 24h in this workspace">{fmtTokens(c.day_tokens)} tokens</Row>
@@ -392,16 +458,41 @@ function CodexCard({ c, now }: { c: Codex; now: number }) {
   );
 }
 
+const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/** Antigravity groups, the one holding the latest conversation's model (else the one closest to a limit) first. */
+function orderGroups(groups: AgyQuotaGroup[], model: string): AgyQuotaGroup[] {
+  const id = norm(model);
+  const label = model ? norm(modelLabel(model)) : '';
+  const holds = (g: AgyQuotaGroup) =>
+    !!id && g.models.some((m) => {
+      const n = norm(m);
+      return !!n && (id.startsWith(n) || label.startsWith(n));
+    });
+  const peak = (g: AgyQuotaGroup) => Math.max(g.five_hour?.used_percent ?? 0, g.weekly?.used_percent ?? 0);
+  return [...groups].sort((a, b) => Number(holds(b)) - Number(holds(a)) || peak(b) - peak(a));
+}
+
+const AGY_STALE: Record<Exclude<Antigravity['quota_status'], 'ok'>, string> = {
+  not_running: "Antigravity isn't running; refreshes when it starts",
+  error: "Couldn't read limits from Antigravity; retrying",
+};
+
+const AGY_NONE: Record<Exclude<Antigravity['quota_status'], 'ok'>, string> = {
+  not_running: 'Plan limits appear while Antigravity is running. Showing totals from local transcripts.',
+  error: "Couldn't read limits from Antigravity; retrying. Showing totals from local transcripts.",
+};
+
 function AntigravityCard({ a, now }: { a: Antigravity; now: number }) {
-  const ctxPct = ctxPercent(a.ctx_tokens, a.ctx_window);
-  const ctxAge = a.ctx_updated_at ? Math.max(0, nowSecs(now) - a.ctx_updated_at) : 0;
   const model = a.model ? modelLabel(a.model) : '';
+  const groups = orderGroups(a.limits ?? [], a.model);
+  const status = a.quota_status === 'ok' ? null : (a.quota_status ?? 'error');
 
   return (
     <>
       <CardHeader
         dot="#4285f4"
-        title="Antigravity"
+        title={a.plan ? `Antigravity · ${a.plan}` : 'Antigravity'}
         right={
           model && (
             <>
@@ -413,42 +504,50 @@ function AntigravityCard({ a, now }: { a: Antigravity; now: number }) {
           )
         }
       />
-      <Section>
-        <Row label="5-hour block · local logs">
-          {a.block_resets_at > nowSecs(now) ? (
-            <>
-              {fmtTokens(a.block_tokens)} tokens
-              <span className="text-[var(--text-dim)]"> · resets in {fmtDuration(a.block_resets_at - nowSecs(now))}</span>
-            </>
-          ) : (
-            <span className="text-[var(--text-dim)]">No active block</span>
-          )}
-        </Row>
-        <p className="text-[12px] leading-relaxed text-[var(--text-dim)]">
-          Totals read from local Antigravity transcripts. Run /usage in Antigravity for plan limits.
-        </p>
-      </Section>
-      {a.ctx_tokens > 0 && (
+      {groups.length > 0 ? (
+        groups.map((g, i) => (
+          <Section key={g.name || i}>
+            {groups.length > 1 && (
+              <div className="-mb-1 text-[11px] uppercase tracking-wide text-[var(--text-dim)]" title={g.models.join(', ')}>
+                {g.name}
+              </div>
+            )}
+            <LimitRows
+              five={g.five_hour}
+              week={g.weekly}
+              now={now}
+              fiveNote={[i === 0 && a.block_tokens > 0 && a.block_resets_at > nowSecs(now) && `${fmtTokens(a.block_tokens)} tokens`]}
+            />
+            {status && i === groups.length - 1 && a.quota_updated_at > 0 && (
+              <Note>
+                Updated {fmtAgo(a.quota_updated_at, now)} · {AGY_STALE[status] ?? AGY_STALE.error}
+              </Note>
+            )}
+          </Section>
+        ))
+      ) : (
         <Section>
-          <MeterRow
-            label="Context window"
-            pct={ctxPct}
-            value={
+          <Row label="5-hour block · local logs">
+            {a.block_resets_at > nowSecs(now) ? (
               <>
-                {fmtTokens(a.ctx_tokens)} / {fmtTokens(a.ctx_window)}{' '}
-                <span className="text-[var(--text-dim)]">({Math.round(ctxPct)}%)</span>
+                {fmtTokens(a.block_tokens)} tokens
+                <span className="text-[var(--text-dim)]"> · resets in {fmtDuration(a.block_resets_at - nowSecs(now))}</span>
               </>
-            }
-            note={
-              a.ctx_updated_at
-                ? `Latest conversation · ${ctxAge < 60 ? 'just now' : `${fmtDuration(ctxAge)} ago`}${
-                    ctxAge > CTX_RECENT_SECS ? ' · idle, may be outdated' : ''
-                  }`
-                : 'Latest conversation'
-            }
-            noteWarn={ctxAge > CTX_RECENT_SECS}
-          />
+            ) : (
+              <span className="text-[var(--text-dim)]">No active block</span>
+            )}
+          </Row>
+          <Note>{AGY_NONE[status ?? 'error'] ?? AGY_NONE.error}</Note>
         </Section>
+      )}
+      {a.ctx_tokens > 0 && (
+        <ContextSection
+          tokens={a.ctx_tokens}
+          window={a.ctx_window}
+          updatedAt={a.ctx_updated_at}
+          now={now}
+          where="Latest conversation"
+        />
       )}
       <Section last>
         <Row label="Last 24h">{fmtTokens(a.day_tokens)} tokens</Row>
@@ -495,70 +594,82 @@ const Chip: React.FC<ChipProps> = ({ name, dot, label, open, onToggle, children 
 const Sep = () => <span className="opacity-40">·</span>;
 const Tag: React.FC<{ children: React.ReactNode }> = ({ children }) => <span className="opacity-60">{children}</span>;
 
+/** 5-hour meter, plus the weekly one once it is filling up (or when there is no 5-hour window). */
+function LimitsInline({ five, week, now }: { five?: QuotaWindow | null; week?: QuotaWindow | null; now: number }) {
+  const showWeek = week && (!five || week.used_percent >= WEEKLY_INLINE_PCT);
+  return (
+    <>
+      {five && (
+        <span className="flex items-center gap-1.5">
+          <Meter pct={five.used_percent} />
+          <Pct pct={five.used_percent} />
+          <Tag>5h</Tag>
+          {five.resets_at > nowSecs(now) && (
+            <>
+              <Sep />
+              <span>↻ {fmtDuration(five.resets_at - nowSecs(now))}</span>
+            </>
+          )}
+        </span>
+      )}
+      {showWeek && (
+        <span className="flex items-center gap-1.5">
+          <Meter pct={week.used_percent} />
+          <Pct pct={week.used_percent} />
+          <Tag>7d</Tag>
+        </span>
+      )}
+    </>
+  );
+}
+
+/** Context fill, small next to limits; with a meter when it is the only gauge. */
+function CtxInline({ pct, meter }: { pct: number; meter?: boolean }) {
+  return (
+    <span className={`flex items-center ${meter ? 'gap-1.5' : 'gap-1'}`}>
+      <Tag>ctx</Tag>
+      {meter && <Meter pct={pct} />}
+      <Pct pct={pct} />
+    </span>
+  );
+}
+
+/** Log totals when there are no plan limits: the 5-hour block, else today's tokens. */
+function BlockInline({ tokens, resetsAt, dayTokens, now }: { tokens: number; resetsAt: number; dayTokens: number; now: number }) {
+  return resetsAt > nowSecs(now) ? (
+    <span className="flex items-center gap-1.5">
+      <Tag>5h</Tag>
+      {fmtTokens(tokens)}
+      <Sep />
+      <span>↻ {fmtDuration(resetsAt - nowSecs(now))}</span>
+    </span>
+  ) : (
+    <span>
+      {fmtTokens(dayTokens)} <Tag>today</Tag>
+    </span>
+  );
+}
+
 function ClaudeInline({ c, now }: { c: Claude; now: number }) {
   const q = c.quota;
   const ctxPct = ctxPercent(c.ctx_tokens, c.ctx_window);
   const ctxRecent = c.ctx_tokens > 0 && c.ctx_updated_at > 0 && nowSecs(now) - c.ctx_updated_at <= CTX_RECENT_SECS;
 
   if (q && (q.five_hour || q.seven_day)) {
-    const five = q.five_hour;
-    const week = q.seven_day;
-    const showWeek = week && (!five || week.used_percent >= WEEKLY_INLINE_PCT);
     return (
       <>
-        {five && (
-          <span className="flex items-center gap-1.5">
-            <Meter pct={five.used_percent} />
-            <Pct pct={five.used_percent} />
-            <Tag>5h</Tag>
-            {five.resets_at > nowSecs(now) && (
-              <>
-                <Sep />
-                <span>↻ {fmtDuration(five.resets_at - nowSecs(now))}</span>
-              </>
-            )}
-          </span>
-        )}
-        {showWeek && (
-          <span className="flex items-center gap-1.5">
-            <Meter pct={week.used_percent} />
-            <Pct pct={week.used_percent} />
-            <Tag>7d</Tag>
-          </span>
-        )}
-        {ctxRecent && (
-          <span className="flex items-center gap-1">
-            <Tag>ctx</Tag>
-            <Pct pct={ctxPct} />
-          </span>
-        )}
+        <LimitsInline five={q.five_hour} week={q.seven_day} now={now} />
+        {ctxRecent && <CtxInline pct={ctxPct} />}
       </>
     );
   }
 
-  // No plan limits (API key, signed out, offline): label everything so the context meter can't be
-  // mistaken for quota.
+  // No plan limits (API key, signed out, never read): label everything so the context meter can't
+  // be mistaken for quota.
   return (
     <>
-      {ctxRecent && (
-        <span className="flex items-center gap-1.5">
-          <Tag>ctx</Tag>
-          <Meter pct={ctxPct} />
-          <Pct pct={ctxPct} />
-        </span>
-      )}
-      {c.block_resets_at > nowSecs(now) ? (
-        <span className="flex items-center gap-1.5">
-          <Tag>5h</Tag>
-          {fmtTokens(c.block_tokens)}
-          <Sep />
-          <span>↻ {fmtDuration(c.block_resets_at - nowSecs(now))}</span>
-        </span>
-      ) : (
-        <span>
-          {fmtTokens(c.day_tokens)} <Tag>today</Tag>
-        </span>
-      )}
+      {ctxRecent && <CtxInline pct={ctxPct} meter />}
+      <BlockInline tokens={c.block_tokens} resetsAt={c.block_resets_at} dayTokens={c.day_tokens} now={now} />
     </>
   );
 }
@@ -588,28 +699,21 @@ function CodexInline({ c }: { c: Codex }) {
 function AntigravityInline({ a, now }: { a: Antigravity; now: number }) {
   const ctxPct = ctxPercent(a.ctx_tokens, a.ctx_window);
   const ctxRecent = a.ctx_tokens > 0 && a.ctx_updated_at > 0 && nowSecs(now) - a.ctx_updated_at <= CTX_RECENT_SECS;
+  const g = orderGroups(a.limits ?? [], a.model)[0];
+
+  if (g) {
+    return (
+      <>
+        <LimitsInline five={g.five_hour} week={g.weekly} now={now} />
+        {ctxRecent && <CtxInline pct={ctxPct} />}
+      </>
+    );
+  }
 
   return (
     <>
-      {ctxRecent && (
-        <span className="flex items-center gap-1.5">
-          <Tag>ctx</Tag>
-          <Meter pct={ctxPct} />
-          <Pct pct={ctxPct} />
-        </span>
-      )}
-      {a.block_resets_at > nowSecs(now) ? (
-        <span className="flex items-center gap-1.5">
-          <Tag>5h</Tag>
-          {fmtTokens(a.block_tokens)}
-          <Sep />
-          <span>↻ {fmtDuration(a.block_resets_at - nowSecs(now))}</span>
-        </span>
-      ) : (
-        <span>
-          {fmtTokens(a.day_tokens)} <Tag>today</Tag>
-        </span>
-      )}
+      {ctxRecent && <CtxInline pct={ctxPct} meter />}
+      <BlockInline tokens={a.block_tokens} resetsAt={a.block_resets_at} dayTokens={a.day_tokens} now={now} />
     </>
   );
 }

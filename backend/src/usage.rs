@@ -3,11 +3,11 @@
 //! `~/.gemini/antigravity*/brain/<id>/.system_generated/logs/transcript.jsonl`).
 //! That covers agents run in the terminal as well as in the chat panel, with no extra wiring.
 //!
-//! Claude's real plan limits (5-hour session and weekly %) are not in the logs. When Claude Code
-//! is signed in with a subscription, they are read from the same OAuth usage endpoint Claude
-//! Code's own `/usage` screen uses, with the access token Claude Code stored. The token is only
-//! read, never refreshed (refreshing would rotate it under Claude Code's feet); when it has
-//! expired the bar falls back to log totals until Claude Code refreshes it on its next run.
+//! Plan limits (5-hour and weekly %) are not in the logs; `limits` reads them from Claude's usage
+//! endpoint and Antigravity's local language server, and keeps the last good reading when a read
+//! fails so the bar does not fall back to log totals on every rate limit.
+
+mod limits;
 
 use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
@@ -24,11 +24,6 @@ use crate::state::AppState;
 const BLOCK_SECS: u64 = 5 * 3600;
 const DAY_SECS: u64 = 24 * 3600;
 const CACHE_TTL: Duration = Duration::from_secs(10);
-/// Plan limits move slowly; poll the endpoint at most this often.
-const QUOTA_TTL: Duration = Duration::from_secs(60);
-/// After a failure (offline, 429, 5xx), wait longer before trying again.
-const QUOTA_RETRY: Duration = Duration::from_secs(300);
-const QUOTA_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 
 #[derive(Clone, Serialize, Default)]
 pub struct ClaudeUsage {
@@ -48,13 +43,16 @@ pub struct ClaudeUsage {
     pub model: String,
     /// Plan limits from the OAuth usage endpoint; None when unavailable (see `quota_status`).
     pub quota: Option<ClaudeQuota>,
-    /// "ok", "no_credentials" (API key / not signed in), "expired" or "error".
+    /// Result of the latest read: "ok", "no_credentials" (API key / not signed in), "expired",
+    /// "rate_limited" or "error". When not "ok", `quota` is the last good reading, if any.
     pub quota_status: &'static str,
+    /// When `quota` was read (unix seconds); 0 when there is none.
+    pub quota_updated_at: u64,
     /// Subscription type Claude Code recorded at sign-in ("pro", "max", ...), if any.
     pub plan: String,
 }
 
-#[derive(Clone, Serialize, Default, Debug, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq)]
 pub struct QuotaWindow {
     /// 0..100
     pub used_percent: f64,
@@ -62,7 +60,7 @@ pub struct QuotaWindow {
     pub resets_at: u64,
 }
 
-#[derive(Clone, Serialize, Default, Debug, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq)]
 pub struct ClaudeQuota {
     pub five_hour: Option<QuotaWindow>,
     pub seven_day: Option<QuotaWindow>,
@@ -104,6 +102,15 @@ pub struct AntigravityUsage {
     pub model: String,
     /// Active conversations seen in the last 24 hours.
     pub sessions_24h: u64,
+    /// Plan limits per model group from the running Antigravity app; empty when unavailable.
+    pub limits: Vec<limits::AgyQuotaGroup>,
+    /// "Pro", "Ultra", ... as Antigravity reports it.
+    pub plan: String,
+    /// Result of the latest read: "ok", "not_running" or "error". When not "ok", `limits` is the
+    /// last good reading, if any.
+    pub quota_status: &'static str,
+    /// When `limits` was read (unix seconds); 0 when there is none.
+    pub quota_updated_at: u64,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -115,16 +122,6 @@ pub struct UsageRes {
 
 static CACHE: Mutex<Option<(Instant, PathBuf, UsageRes)>> = Mutex::new(None);
 
-#[derive(Clone)]
-struct QuotaRead {
-    quota: Option<ClaudeQuota>,
-    status: &'static str,
-    plan: String,
-}
-
-/// Last endpoint reading and when to ask again.
-static QUOTA: Mutex<Option<(Instant, QuotaRead)>> = Mutex::new(None);
-
 pub async fn get_usage(State(state): State<AppState>) -> Json<UsageRes> {
     let ws = state.workspace_path().await;
     if let Some((at, p, res)) = CACHE.lock().ok().and_then(|g| g.clone()) {
@@ -132,18 +129,38 @@ pub async fn get_usage(State(state): State<AppState>) -> Json<UsageRes> {
             return Json(res);
         }
     }
-    let quota = claude_quota(state.http_client()).await;
+    let agy_dirs = home_dir().map(|h| antigravity_data_dirs(&h)).unwrap_or_default();
     let ws2 = ws.clone();
-    let mut res = tokio::task::spawn_blocking(move || collect(&ws2)).await.unwrap_or_default();
-    if res.claude.is_none() && quota.quota.is_some() {
-        // Signed in with fresh limits but no recent local logs: still worth showing.
+    let logs = tokio::task::spawn_blocking(move || collect(&ws2));
+    let (claude_q, agy_q, logs) =
+        tokio::join!(limits::claude(state.http_client()), limits::antigravity(&agy_dirs), logs);
+    let mut res = logs.unwrap_or_default();
+
+    if res.claude.is_none() && claude_q.value.is_some() {
+        // Signed in with limits but no recent local logs: still worth showing.
         res.claude = Some(ClaudeUsage { ctx_window: 200_000, ..Default::default() });
     }
     if let Some(c) = res.claude.as_mut() {
-        c.quota = quota.quota;
-        c.quota_status = quota.status;
-        c.plan = quota.plan;
+        c.quota_status = claude_q.status;
+        c.quota_updated_at = claude_q.updated_at;
+        if let Some(l) = claude_q.value {
+            c.quota = Some(l.quota);
+            c.plan = l.plan;
+        }
     }
+
+    if res.antigravity.is_none() && agy_q.value.is_some() {
+        res.antigravity = Some(AntigravityUsage { ctx_window: 1_000_000, ..Default::default() });
+    }
+    if let Some(a) = res.antigravity.as_mut() {
+        a.quota_status = agy_q.status;
+        a.quota_updated_at = agy_q.updated_at;
+        if let Some(l) = agy_q.value {
+            a.limits = l.groups;
+            a.plan = l.plan;
+        }
+    }
+
     if let Ok(mut g) = CACHE.lock() {
         *g = Some((Instant::now(), ws, res.clone()));
     }
@@ -161,88 +178,16 @@ fn claude_config_dir() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|h| h.join(".claude")))
 }
 
-async fn claude_quota(client: &reqwest::Client) -> QuotaRead {
-    if let Some((next, read)) = QUOTA.lock().ok().and_then(|g| g.clone()) {
-        if Instant::now() < next {
-            return read;
-        }
-    }
-    let read = fetch_quota(client).await;
-    let ttl = if read.status == "error" { QUOTA_RETRY } else { QUOTA_TTL };
-    if let Ok(mut g) = QUOTA.lock() {
-        *g = Some((Instant::now() + ttl, read.clone()));
-    }
-    read
-}
-
-async fn fetch_quota(client: &reqwest::Client) -> QuotaRead {
-    let none = |status| QuotaRead { quota: None, status, plan: String::new() };
-    // macOS keeps these in the Keychain instead; reading it would prompt, so only the file is used.
-    let Some(path) = claude_config_dir().map(|d| d.join(".credentials.json")) else {
-        return none("no_credentials");
-    };
-    let Ok(text) = tokio::fs::read_to_string(&path).await else { return none("no_credentials") };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return none("no_credentials") };
-    let Some(oauth) = v.get("claudeAiOauth") else { return none("no_credentials") };
-    let plan = oauth.get("subscriptionType").and_then(Value::as_str).unwrap_or("").to_string();
-    let Some(token) = oauth.get("accessToken").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
-        return none("no_credentials");
-    };
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    let expires_ms = oauth.get("expiresAt").and_then(Value::as_u64).unwrap_or(u64::MAX);
-    if expires_ms <= now_ms {
-        return QuotaRead { quota: None, status: "expired", plan };
-    }
-    let resp = client
-        .get(QUOTA_URL)
-        .bearer_auth(token)
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .header(reqwest::header::USER_AGENT, concat!("vireo/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await;
-    let body = match resp {
-        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
-        Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
-            return QuotaRead { quota: None, status: "expired", plan };
-        }
-        _ => None,
-    };
-    match body.as_ref().and_then(parse_quota) {
-        Some(q) => QuotaRead { quota: Some(q), status: "ok", plan },
-        None => QuotaRead { quota: None, status: "error", plan },
-    }
-}
-
-/// `{ five_hour: { utilization, resets_at }, seven_day: {...}, seven_day_opus, seven_day_sonnet }`
-fn parse_quota(v: &Value) -> Option<ClaudeQuota> {
-    let win = |k: &str| {
-        let w = v.get(k).filter(|w| w.is_object())?;
-        let used_percent = w.get("utilization").and_then(Value::as_f64)?;
-        let resets_at = match w.get("resets_at") {
-            Some(Value::String(s)) => parse_iso(s).unwrap_or(0),
-            Some(n) => n.as_u64().unwrap_or(0),
-            None => 0,
-        };
-        Some(QuotaWindow { used_percent: used_percent.clamp(0.0, 100.0), resets_at })
-    };
-    let q = ClaudeQuota {
-        five_hour: win("five_hour"),
-        seven_day: win("seven_day"),
-        seven_day_opus: win("seven_day_opus"),
-        seven_day_sonnet: win("seven_day_sonnet"),
-    };
-    (q.five_hour.is_some() || q.seven_day.is_some()).then_some(q)
-}
-
-fn antigravity_brain_dirs(home: &Path) -> Vec<PathBuf> {
+/// Antigravity's data dirs (`ANTIGRAVITY_DATA_DIR`, then the CLI, desktop app and IDE defaults).
+/// Each holds `brain/` (transcripts) and `daemon/` (running language servers).
+fn antigravity_data_dirs(home: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(custom) = std::env::var_os("ANTIGRAVITY_DATA_DIR") {
-        dirs.push(PathBuf::from(custom).join("brain"));
+        dirs.push(PathBuf::from(custom));
     }
     let gemini = home.join(".gemini");
     for name in ["antigravity-cli", "antigravity", "antigravity-ide"] {
-        let p = gemini.join(name).join("brain");
+        let p = gemini.join(name);
         if !dirs.contains(&p) {
             dirs.push(p);
         }
@@ -256,7 +201,7 @@ fn collect(ws: &Path) -> UsageRes {
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let claude_root = claude_config_dir().unwrap_or_else(|| home.join(".claude")).join("projects");
-    let agy_dirs = antigravity_brain_dirs(&home);
+    let agy_dirs: Vec<PathBuf> = antigravity_data_dirs(&home).into_iter().map(|d| d.join("brain")).collect();
     UsageRes {
         claude: claude_usage(&claude_root, ws, now),
         codex: codex_usage(&home.join(".codex").join("sessions"), ws, now),
@@ -862,6 +807,7 @@ fn antigravity_usage(brain_dirs: &[PathBuf], now: u64) -> Option<AntigravityUsag
         ctx_updated_at,
         model,
         sessions_24h,
+        ..Default::default()
     })
 }
 
@@ -908,22 +854,6 @@ mod tests {
         assert_eq!(parse_iso("2026-11-28T07:54:00-05:00"), Some(1_795_870_440));
     }
 
-    #[test]
-    fn parses_oauth_quota() {
-        let v: Value = serde_json::from_str(
-            r#"{"five_hour":{"utilization":37.0,"resets_at":"2026-11-28T12:54:00.5+00:00"},
-                "seven_day":{"utilization":26,"resets_at":null},
-                "seven_day_opus":null,
-                "seven_day_sonnet":{"utilization":24.0,"resets_at":"2026-11-28T12:54:00Z"}}"#,
-        )
-        .unwrap();
-        let q = parse_quota(&v).unwrap();
-        assert_eq!(q.five_hour, Some(QuotaWindow { used_percent: 37.0, resets_at: 1_795_870_440 }));
-        assert_eq!(q.seven_day, Some(QuotaWindow { used_percent: 26.0, resets_at: 0 }));
-        assert_eq!(q.seven_day_opus, None);
-        assert_eq!(q.seven_day_sonnet.map(|w| w.used_percent), Some(24.0));
-        assert!(parse_quota(&serde_json::json!({ "error": "x" })).is_none());
-    }
 
     #[test]
     fn detects_context_window() {

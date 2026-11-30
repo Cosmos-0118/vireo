@@ -81,7 +81,7 @@ export interface RateWindow {
   resets_at: number;
 }
 
-/** A Claude plan limit window from the OAuth usage endpoint. */
+/** A plan limit window (Claude's usage endpoint or Antigravity's quota summary). */
 export interface QuotaWindow {
   /** 0..100 */
   used_percent: number;
@@ -96,6 +96,15 @@ export interface ClaudeQuota {
   seven_day_sonnet: QuotaWindow | null;
 }
 
+/** An Antigravity model group; its models share a 5-hour and a weekly limit. */
+export interface AgyQuotaGroup {
+  name: string;
+  /** Display names of the models in the group ("Gemini 4 Neon", ...). */
+  models: string[];
+  five_hour: QuotaWindow | null;
+  weekly: QuotaWindow | null;
+}
+
 export interface AgentUsageRes {
   claude: {
     block_tokens: number;
@@ -108,8 +117,11 @@ export interface AgentUsageRes {
     /** Unix seconds the latest conversation last changed; 0 when none. */
     ctx_updated_at: number;
     model: string;
+    /** Latest good reading; kept while later reads fail (see `quota_status`). */
     quota: ClaudeQuota | null;
-    quota_status: 'ok' | 'no_credentials' | 'expired' | 'error';
+    quota_status: 'ok' | 'no_credentials' | 'expired' | 'rate_limited' | 'error';
+    /** Unix seconds `quota` was read; 0 when none. */
+    quota_updated_at: number;
     plan: string;
   } | null;
   codex: {
@@ -131,6 +143,12 @@ export interface AgentUsageRes {
     ctx_updated_at: number;
     model: string;
     sessions_24h: number;
+    /** Plan limits per model group; empty when unavailable. Kept while later reads fail. */
+    limits: AgyQuotaGroup[];
+    plan: string;
+    quota_status: 'ok' | 'not_running' | 'error';
+    /** Unix seconds `limits` was read; 0 when none. */
+    quota_updated_at: number;
   } | null;
 }
 
