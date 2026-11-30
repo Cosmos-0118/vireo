@@ -107,9 +107,30 @@ interface SingleTerminalProps {
   theme: LiteTheme;
   workspaceKey: string;
   registerReader: (id: string, reader: (() => string) | null) => void;
-  onExit: (sid: string) => void;
+  onExit: (sid: string, code: number | null) => void;
 }
 
+/**
+ * A task tab's state: `undefined` while its process runs, then its exit code (`null` when the
+ * backend did not report one).
+ */
+const TaskStatusIcon: React.FC<{ state: number | null | undefined }> = ({ state }) => {
+  if (state === undefined) {
+    return (
+      <span className="relative flex w-[13px] h-[13px] items-center justify-center shrink-0" title="Running">
+        <span className="w-1.5 h-1.5 rounded-full bg-[var(--added-fg)] animate-pulse" />
+      </span>
+    );
+  }
+  if (state === null || state === 0) {
+    return <Check size={13} className="shrink-0 text-[var(--added-fg)]" aria-label="Finished" />;
+  }
+  return (
+    <span title={`Exited with code ${state}`} className="flex shrink-0">
+      <X size={13} className="text-[var(--danger)]" />
+    </span>
+  );
+};
 /** A plain shell tab not shown for this long frees its emulator (see `SingleTerminal`). */
 const PARK_AFTER_MS = 5 * 60_000;
 
@@ -151,7 +172,7 @@ const SingleTerminal: React.FC<SingleTerminalProps> = (props) => {
         sid={sid}
         onExit={() => {
           setGoneWhileParked(true);
-          onExit(sid);
+          onExit(sid, null);
         }}
       />
     );
@@ -178,6 +199,8 @@ const LiveTerminal: React.FC<SingleTerminalProps> = ({
   const { termRef } = usePtyTerminal(hostRef, {
     sessionKey: ptySid(workspaceKey, tab),
     cmd: tab.cmd,
+    // Task tabs end with their command, so the tab (and the Run menu) knows when it is done.
+    once: !!tab.taskId,
     cwd: tab.cwd,
     env: tab.env,
     active,
@@ -188,7 +211,7 @@ const LiveTerminal: React.FC<SingleTerminalProps> = ({
     scrollback: isAgent ? 3000 : 1500,
     exitMessage: isAgent ? '[Agent session ended]' : '[Process exited]',
     focusOnOpen: isAgent,
-    onExit: () => onExit(ptySid(workspaceKey, tab)),
+    onExit: (code) => onExit(ptySid(workspaceKey, tab), code),
   });
 
   useEffect(() => {
@@ -383,8 +406,6 @@ interface TerminalPanelProps {
   theme: LiteTheme;
   workspacePath: string;
   pendingCommand: PendingTaskCommand | null;
-  /** Reports which tasks currently own a terminal tab (task ids). */
-  onTaskTabsChange?: (taskIds: string[]) => void;
   /** Increment to open the "Launch CLI agent" menu (e.g. from the Agent Chat header). */
   launcherSignal?: number;
   /** Increment to open a new shell tab (the initial value is ignored). */
@@ -407,7 +428,6 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   theme,
   workspacePath,
   pendingCommand,
-  onTaskTabsChange,
   launcherSignal = 0,
   newShellSignal = 0,
   newShellCwd = '',
@@ -419,10 +439,12 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   onLiveTasksChange,
   focusTask,
 }) => {
-  // Backend sessions whose process has ended (keyed by session id, so a restart is live again).
-  const [exited, setExited] = useState<ReadonlySet<string>>(() => new Set());
+  // Backend sessions whose process has ended (keyed by session id, so a restart is live again),
+  // with the exit code when the backend reported one.
+  const [exited, setExited] = useState<ReadonlyMap<string, number | null>>(() => new Map());
   const markExited = React.useCallback(
-    (sid: string) => setExited((s) => (s.has(sid) ? s : new Set(s).add(sid))),
+    (sid: string, code: number | null) =>
+      setExited((m) => (m.has(sid) && m.get(sid) === code ? m : new Map(m).set(sid, code))),
     []
   );
   const [tabs, setTabs] = useState<TermTabSpec[]>([
@@ -504,10 +526,6 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     if (lastId) setActiveId(lastId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingCommand]);
-
-  useEffect(() => {
-    onTaskTabsChange?.(tabs.flatMap((t) => (t.taskId ? [t.taskId] : [])));
-  }, [tabs, onTaskTabsChange]);
 
   useEffect(() => {
     onLiveTasksChange?.(
@@ -626,6 +644,8 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
               )}
               {t.kind === 'agent' ? (
                 <Sparkles size={13} className="text-[var(--accent)]" />
+              ) : t.taskId ? (
+                <TaskStatusIcon state={exited.get(ptySid(workspacePath, t))} />
               ) : (
                 <TerminalIcon size={13} />
               )}
@@ -671,11 +691,11 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0 self-center">
-          {activeTab?.kind === 'agent' && (
+          {(activeTab?.kind === 'agent' || activeTab?.taskId) && (
             <button
               onClick={() => restartTab(activeTab.id)}
               className="p-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] rounded-md cursor-pointer"
-              title="Restart agent"
+              title={activeTab.kind === 'agent' ? 'Restart agent' : 'Re-run task'}
             >
               <RotateCw size={14} />
             </button>

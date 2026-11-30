@@ -135,6 +135,8 @@ export interface PtyTerminalOptions {
    */
   sessionKey: string;
   cmd?: string;
+  /** End the session when `cmd` finishes (Run tasks) instead of leaving a shell behind. */
+  once?: boolean;
   /** Working directory relative to the workspace root. */
   cwd?: string;
   /** Extra environment variables for the spawned shell. */
@@ -147,8 +149,11 @@ export interface PtyTerminalOptions {
   scrollback: number;
   exitMessage: string;
   focusOnOpen?: boolean;
-  /** The shell's process ended (the backend closed the session normally). */
-  onExit?: () => void;
+  /**
+   * The shell's process ended (the backend closed the session normally). `code` is its exit
+   * code when the backend reports one (`once` sessions).
+   */
+  onExit?: (code: number | null) => void;
 }
 
 /** Clean plain-text tail of the terminal, read from the parsed buffer (no ANSI). */
@@ -561,6 +566,7 @@ export function usePtyTerminal(
           sid: sessionKey,
         });
         if (cmd) params.set('cmd', cmd);
+        if (cmd && options.once) params.set('once', '1');
         if (options.cwd) params.set('cwd', options.cwd);
         if (options.env && Object.keys(options.env).length > 0)
           params.set('env', JSON.stringify(options.env));
@@ -670,8 +676,14 @@ export function usePtyTerminal(
           flushHeld();
           reveal();
           if (ev.code === 1000) {
-            term.write('\r\n\x1b[90m' + exitMessage + '\x1b[0m\r\n');
-            optsRef.current.onExit?.();
+            const m = /^exited:(\d+)$/.exec(ev.reason || '');
+            const code = m ? Number(m[1]) : null;
+            term.write(
+              code !== null && code !== 0
+                ? `\r\n\x1b[31m[Process exited with code ${code}]\x1b[0m\r\n`
+                : '\r\n\x1b[90m' + exitMessage + '\x1b[0m\r\n'
+            );
+            optsRef.current.onExit?.(code);
             return;
           }
           if (attempt >= MAX_RECONNECTS) {

@@ -37,7 +37,7 @@ interface RunMenuProps {
   prefs: TaskPrefs;
   /** Contextual "run the focused file" task, if any. */
   fileTask: TaskItem | null;
-  /** Task ids that currently own a terminal tab. */
+  /** Task ids whose process is currently running in a terminal tab. */
   runningIds: string[];
   onRun: (task: TaskItem, opts?: { newTab?: boolean }) => void;
   onRunAdHoc: (command: string) => void;

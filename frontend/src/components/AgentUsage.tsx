@@ -508,7 +508,12 @@ function AntigravityCard({ a, now }: { a: Antigravity; now: number }) {
         groups.map((g, i) => (
           <Section key={g.name || i}>
             {groups.length > 1 && (
-              <div className="-mb-1 text-[11px] uppercase tracking-wide text-[var(--text-dim)]" title={g.models.join(', ')}>
+              // Explicit mb wins over the Section's space-y gap (zero-specificity in Tailwind v4),
+              // keeping the group label close to, but clear of, its first meter.
+              <div
+                className="mb-2.5 text-[11px] leading-4 font-medium uppercase tracking-wider text-[var(--text-dim)]"
+                title={g.models.join(', ')}
+              >
                 {g.name}
               </div>
             )}

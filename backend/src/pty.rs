@@ -35,6 +35,8 @@ const FLOOD_LIMIT: u64 = 1536 * 1024;
 const MAX_DETACHED: usize = 4;
 /// Sessions with no attached client for this long are killed.
 const DETACHED_TTL: Duration = Duration::from_secs(30 * 60);
+/// Finished `once` sessions kept for replay (see `finished`).
+const MAX_FINISHED: usize = 8;
 
 #[derive(Deserialize)]
 pub struct PtyQuery {
@@ -50,6 +52,9 @@ pub struct PtyQuery {
     /// Hold the session without streaming it: the client's tab exists but its emulator was
     /// freed. Keeps the shell from being reaped as detached and reports its exit; never spawns.
     pub parked: Option<bool>,
+    /// Run `cmd` and end the session when it finishes (Run tasks), instead of leaving an
+    /// interactive shell behind. The close frame then carries the exit code.
+    pub once: Option<bool>,
 }
 
 /// Per-session spawn options beyond the shell command: sub-directory and environment.
@@ -57,6 +62,7 @@ pub struct PtyQuery {
 struct SpawnExtra {
     cwd: Option<PathBuf>,
     env: Vec<(String, String)>,
+    once: bool,
 }
 
 impl SpawnExtra {
@@ -90,7 +96,7 @@ impl SpawnExtra {
                     .collect()
             })
             .unwrap_or_default();
-        Self { cwd, env }
+        Self { cwd, env, once: q.once == Some(true) && q.cmd.as_deref().is_some_and(|c| !c.trim().is_empty()) }
     }
 }
 
@@ -754,11 +760,13 @@ pub async fn list_cli_tools(Query(q): Query<CliToolsQuery>) -> Json<Vec<CliToolS
 }
 
 #[cfg(windows)]
+#[cfg(windows)]
 fn build_windows_shell(
     shell_exe: &str,
     workspace: &Path,
     path_env: &OsStr,
     custom_cmd: Option<&str>,
+    once: bool,
 ) -> CommandBuilder {
     let mut c = CommandBuilder::new(shell_exe);
     c.arg("-NoLogo");
@@ -768,21 +776,31 @@ fn build_windows_shell(
     let utf8_init = "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)";
 
     if let Some(custom) = custom_cmd.map(str::trim).filter(|s| !s.is_empty()) {
-        c.arg("-NoExit");
+        if !once {
+            c.arg("-NoExit");
+        }
         c.arg("-Command");
+        // A `once` command runs on its own line (a trailing `#` comment cannot swallow what
+        // follows) and the shell exits with the command's status.
+        let run = if once {
+            format!("\n{custom}\n$vireoOk = $?; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (-not $vireoOk) {{ exit 1 }}\n")
+        } else {
+            custom.to_string()
+        };
         let first_tok = custom.split_whitespace().next().unwrap_or("");
         if let Some((spec, matched_cmd)) = find_known_tool(first_tok) {
             let script = format!(
-                "{utf8}; if (Get-Command '{exe}' -ErrorAction SilentlyContinue) {{ {cmd} }} else {{ Write-Host \"`n[Vireo] '{exe}' is not installed or not on PATH.\" -ForegroundColor Yellow; Write-Host \"Install with: {hint}\" -ForegroundColor Cyan; Write-Host \"After installing, click {label} above or run '{exe}' right here.`n\" -ForegroundColor DarkGray }}",
+                "{utf8}; if (Get-Command '{exe}' -ErrorAction SilentlyContinue) {{ {cmd} }} else {{ Write-Host \"`n[Vireo] '{exe}' is not installed or not on PATH.\" -ForegroundColor Yellow; Write-Host \"Install with: {hint}\" -ForegroundColor Cyan; Write-Host \"After installing, click {label} above or run '{exe}' right here.`n\" -ForegroundColor DarkGray{missing} }}",
                 utf8 = utf8_init,
                 exe = matched_cmd,
-                cmd = custom,
+                cmd = run,
                 hint = spec.win_install,
                 label = spec.label,
+                missing = if once { "; exit 127" } else { "" },
             );
             c.arg(script);
         } else {
-            c.arg(format!("{}; {}", utf8_init, custom));
+            c.arg(format!("{}; {}", utf8_init, run));
         }
     } else {
         c.arg("-NoExit");
@@ -806,23 +824,34 @@ fn build_unix_shell(
     workspace: &Path,
     path_env: &OsStr,
     custom_cmd: Option<&str>,
+    once: bool,
 ) -> CommandBuilder {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
     let mut c = CommandBuilder::new(&shell);
     if let Some(custom) = custom_cmd.map(str::trim).filter(|s| !s.is_empty()) {
         c.arg("-lc");
+        // A `once` command ends the session with its own status; otherwise an interactive
+        // login shell takes over when it finishes.
+        let tail = if once {
+            String::new()
+        } else {
+            format!("; exec \"{}\" -l", shell)
+        };
         let first_tok = custom.split_whitespace().next().unwrap_or("");
         if let Some((spec, matched_cmd)) = find_known_tool(first_tok) {
             let script = format!(
-                "if command -v {exe} >/dev/null 2>&1; then {cmd}; else printf '\\n\\033[33m[Vireo] '\\''{exe}'\\'' is not installed or not on PATH.\\033[0m\\n\\033[36mInstall with: {hint}\\033[0m\\n\\n'; fi; exec \"{shell}\" -l",
+                "if command -v {exe} >/dev/null 2>&1; then {cmd}; else printf '\\n\\033[33m[Vireo] '\\''{exe}'\\'' is not installed or not on PATH.\\033[0m\\n\\033[36mInstall with: {hint}\\033[0m\\n\\n'{missing}; fi{tail}",
                 exe = matched_cmd,
                 cmd = custom,
                 hint = spec.unix_install,
-                shell = shell,
+                missing = if once { "; exit 127" } else { "" },
+                tail = tail,
             );
             c.arg(script);
+        } else if once {
+            c.arg(custom);
         } else {
-            c.arg(format!("{}; exec \"{}\" -l", custom, shell));
+            c.arg(format!("{}{}", custom, tail));
         }
     }
     c.cwd(workspace);
@@ -1076,6 +1105,10 @@ struct PtySession {
     /// Bumped (to the ring end) whenever output arrives or the process exits.
     updates: watch::Sender<u64>,
     exited: AtomicBool,
+    /// Ends with its command (`PtyQuery::once`); kept in `finished` for replay after exit.
+    once: bool,
+    /// The process's exit code, once it has ended.
+    exit_code: Mutex<Option<u32>>,
     /// Set by the control thread once the shell is gone and the PTY is closed.
     closed: Arc<AtomicBool>,
     /// Read cursor of every attached client (conn id -> absolute offset).
@@ -1125,6 +1158,24 @@ pub fn shutdown_all(timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline && !all.iter().all(|s| s.closed.load(Ordering::Acquire)) {
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+/// `once` sessions that have ended, oldest first. A client re-attaching to one (terminal engine
+/// switched, connection dropped) gets its final output and exit code instead of a re-run.
+fn finished() -> &'static Mutex<Vec<Arc<PtySession>>> {
+    static FINISHED: OnceLock<Mutex<Vec<Arc<PtySession>>>> = OnceLock::new();
+    FINISHED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn finished_session(sid: &str) -> Option<Arc<PtySession>> {
+    finished().lock().unwrap().iter().find(|s| s.id == sid).cloned()
+}
+
+/// Close-frame reason for an ended session: `exited` or `exited:<code>`.
+fn exit_reason(session: &PtySession) -> String {
+    match *session.exit_code.lock().unwrap() {
+        Some(code) => format!("exited:{code}"),
+        None => "exited".to_string(),
     }
 }
 
@@ -1202,19 +1253,19 @@ fn spawn_session(
     let spawn_result = {
         let has_pwsh = find_command_in_path("pwsh.exe", &path_env).is_some();
         if has_pwsh {
-            let mut pwsh_cmd = build_windows_shell("pwsh.exe", workspace, &path_env, custom_cmd);
+            let mut pwsh_cmd = build_windows_shell("pwsh.exe", workspace, &path_env, custom_cmd, extra.once);
             extra.apply(&mut pwsh_cmd);
             match pair.slave.spawn_command(pwsh_cmd) {
                 Ok(child) => Ok(child),
                 Err(_) => {
                     let mut ps_cmd =
-                        build_windows_shell("powershell.exe", workspace, &path_env, custom_cmd);
+                        build_windows_shell("powershell.exe", workspace, &path_env, custom_cmd, extra.once);
                     extra.apply(&mut ps_cmd);
                     pair.slave.spawn_command(ps_cmd)
                 }
             }
         } else {
-            let mut ps_cmd = build_windows_shell("powershell.exe", workspace, &path_env, custom_cmd);
+            let mut ps_cmd = build_windows_shell("powershell.exe", workspace, &path_env, custom_cmd, extra.once);
             extra.apply(&mut ps_cmd);
             pair.slave.spawn_command(ps_cmd)
         }
@@ -1222,7 +1273,7 @@ fn spawn_session(
 
     #[cfg(not(windows))]
     let spawn_result = {
-        let mut cmd = build_unix_shell(workspace, &path_env, custom_cmd);
+        let mut cmd = build_unix_shell(workspace, &path_env, custom_cmd, extra.once);
         extra.apply(&mut cmd);
         pair.slave.spawn_command(cmd)
     };
@@ -1255,6 +1306,8 @@ fn spawn_session(
         }),
         updates,
         exited: AtomicBool::new(false),
+        once: extra.once,
+        exit_code: Mutex::new(None),
         closed: Arc::new(AtomicBool::new(false)),
         cursors: Mutex::new(HashMap::new()),
         detached_since: Mutex::new(Some(Instant::now())),
@@ -1300,6 +1353,29 @@ fn spawn_session(
                     }
                 }
             }
+            // The output pipe can close just before the child is reaped (Unix): give the waiter
+            // a moment so the close frame can report the exit code.
+            if session.once {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while session.exit_code.lock().unwrap().is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // Kept for replay before `exited` is visible, so a client connecting meanwhile finds
+            // either the live session or the finished one and never re-runs the command. A
+            // session already dropped by `kill_pty` (tab closed / re-run) is not kept.
+            let registered = sessions()
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .is_some_and(|s| Arc::ptr_eq(s, &session));
+            if session.once && registered {
+                let mut done = finished().lock().unwrap();
+                done.retain(|s| s.id != session.id);
+                done.push(session.clone());
+                let excess = done.len().saturating_sub(MAX_FINISHED);
+                done.drain(..excess);
+            }
             session.exited.store(true, Ordering::SeqCst);
             remove_session(&session);
             session.kill(); // make sure the control thread reaps the child
@@ -1317,8 +1393,10 @@ fn spawn_session(
         let exit_tx = session.cmd_tx.clone();
         let done = child_done.clone();
         let mut child = child;
+        let session = session.clone();
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let status = child.wait();
+            *session.exit_code.lock().unwrap() = status.ok().map(|s| s.exit_code());
             done.store(true, Ordering::Release);
             let _ = exit_tx.send(PtyCmd::Exited);
         });
@@ -1400,6 +1478,11 @@ fn get_or_create(
     if let Some(existing) = sessions().lock().unwrap().get(sid) {
         if !existing.exited.load(Ordering::SeqCst) {
             return Ok(existing.clone());
+        }
+    }
+    if extra.once {
+        if let Some(done) = finished_session(sid) {
+            return Ok(done);
         }
     }
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
@@ -1484,6 +1567,7 @@ pub async fn ws_pty(
 
 /// Explicitly end a session (tab closed, agent relaunched, workspace changed).
 pub async fn kill_pty(Query(q): Query<KillQuery>) -> StatusCode {
+    finished().lock().unwrap().retain(|s| s.id != q.sid);
     let session = sessions().lock().unwrap().remove(&q.sid);
     if let Some(s) = session {
         s.kill();
@@ -1649,7 +1733,7 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
             let _ = ws_tx
                 .send(Message::Close(Some(CloseFrame {
                     code: 1000,
-                    reason: "exited".into(),
+                    reason: exit_reason(&session).into(),
                 })))
                 .await;
         })
@@ -1701,6 +1785,44 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::{drop_stale_reports, take_startup_dsr, ModeScanner, ReportModes};
+
+    /// A `once` session ends with its command, reports the exit code, and is kept for replay so
+    /// re-attaching does not run the command again.
+    #[test]
+    fn once_session_ends_with_command_and_keeps_exit_code() {
+        use super::{finished_session, get_or_create, sessions, SpawnExtra};
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir();
+        let extra = SpawnExtra {
+            once: true,
+            ..SpawnExtra::default()
+        };
+        let sid = format!("test-once-{}", std::process::id());
+        let s = get_or_create(&sid, 80, 24, &dir, Some("exit 3"), &extra).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !s.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(s.exited.load(Ordering::SeqCst), "the shell should end with its command");
+        assert_eq!(*s.exit_code.lock().unwrap(), Some(3));
+        assert!(!sessions().lock().unwrap().contains_key(&sid));
+
+        let again = get_or_create(&sid, 80, 24, &dir, Some("exit 3"), &extra).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&s, &again), "re-attach replays instead of re-running");
+        assert!(finished_session(&sid).is_some());
+
+        // A failing native command's status survives the wrapper script.
+        let native = if cfg!(windows) { "cmd /c exit 5" } else { "sh -c 'exit 5'" };
+        let sid2 = format!("{sid}-native");
+        let s2 = get_or_create(&sid2, 80, 24, &dir, Some(native), &extra).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !s2.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(*s2.exit_code.lock().unwrap(), Some(5));
+    }
 
     #[test]
     fn strips_conpty_startup_query() {

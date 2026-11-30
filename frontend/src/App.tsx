@@ -257,9 +257,9 @@ export function App() {
   const [allFiles, setAllFiles] = useState<string[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [projectDefaultTask, setProjectDefaultTask] = useState<string | null>(null);
-  const [runningTaskIds, setRunningTaskIds] = useState<string[]>([]);
-  /** Task tabs whose process is still alive (status bar pill). */
+  /** Task tabs whose process is still alive (status bar pill, Run menu running state). */
   const [liveTasks, setLiveTasks] = useState<LiveTask[]>([]);
+  const liveTaskIds = useMemo(() => liveTasks.map((t) => t.taskId), [liveTasks]);
   const [focusTask, setFocusTask] = useState<{ taskId: string; n: number } | null>(null);
   const handleLiveTasksChange = useCallback((next: LiveTask[]) => {
     setLiveTasks((prev) =>
@@ -1929,12 +1929,6 @@ export function App() {
     }
   };
 
-  const handleTaskTabsChange = useCallback((ids: string[]) => {
-    setRunningTaskIds((prev) =>
-      prev.length === ids.length && prev.every((id, i) => id === ids[i]) ? prev : ids
-    );
-  }, []);
-
   const handleAskAgent = (text: string) => {
     setShowAgent(true);
     setAgentDraftAppend({ id: Date.now(), text });
@@ -2277,7 +2271,7 @@ export function App() {
               tasks={rankedTasks}
               prefs={taskPrefs}
               fileTask={fileTask}
-              runningIds={runningTaskIds}
+              runningIds={liveTaskIds}
               onRun={handleRunTask}
               onRunAdHoc={handleRunAdHoc}
               onStop={handleStopTask}
@@ -3009,7 +3003,6 @@ export function App() {
                     theme={activeTheme}
                     workspacePath={workspace.path}
                     pendingCommand={pendingCmd}
-                    onTaskTabsChange={handleTaskTabsChange}
                     launcherSignal={launcherSignal}
                     newShellSignal={newShellSignal}
                     newShellCwd={newShellCwd}
