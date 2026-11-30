@@ -52,8 +52,9 @@ function PixelV() {
     canvas.height = height * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const color =
+    const readColor = () =>
       getComputedStyle(canvas).getPropertyValue('--accent').trim() || '#3b82f6';
+    let color = readColor();
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     const size = CELL - GAP;
@@ -95,9 +96,19 @@ function PixelV() {
       ctx.globalAlpha = 1;
     };
 
+    // Themes are applied as inline CSS vars on <html>; pick up accent changes live.
+    const root = document.documentElement;
+    const observer = new MutationObserver(() => {
+      const next = readColor();
+      if (next === color) return;
+      color = next;
+      if (reduced) draw(0);
+    });
+    observer.observe(root, { attributes: true, attributeFilter: ['style', 'class', 'data-theme-type'] });
+
     if (reduced) {
       draw(0);
-      return;
+      return () => observer.disconnect();
     }
 
     let raf = 0;
@@ -107,7 +118,10 @@ function PixelV() {
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
   }, []);
 
   return (
