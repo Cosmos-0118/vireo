@@ -207,26 +207,26 @@ Vireo is an open-source project and its Windows binaries are currently **unsigne
 
 <!-- This block is updated automatically by the release workflow (scripts/update-release-integrity.ps1). Do not edit it by hand. -->
 <!-- release-integrity:start -->
-- **Latest release:** [Vireo 0.19.0](https://github.com/Cosmos-0118/vireo/releases/tag/v0.19.0)
+- **Latest release:** [Vireo 0.20.0](https://github.com/Cosmos-0118/vireo/releases/tag/v0.20.0)
 - **SHA256 checksums:**
 
   | File | SHA256 |
   | --- | --- |
-  | `Vireo-0.19.0-win-x64.zip` | `249ac277d6a7b5bd282e81e359c1bb017e43f190e4cf3b8ca67eee19dc0238d8` |
-  | `Vireo-Setup-0.19.0.exe` | `582d7078df9e99062d19a7dd31b8d1742319932c4a9ff8928b67947746b88071` |
+  | `Vireo-0.20.0-win-x64.zip` | `1119a82acce0a297c6d878f0a7992d7b5b05bf835e267a51d224098a4b3d75db` |
+  | `Vireo-Setup-0.20.0.exe` | `699a24cb53dc00e196c5319e1c1a6589ab64eb548c0b460ef2f7bf2440b5ba7b` |
 
   The same values are published as `SHA256SUMS.txt` on the release page.
 
 - **Verify locally** (run in the folder you downloaded to):
 
   ```powershell
-  (Get-FileHash .\Vireo-Setup-0.19.0.exe -Algorithm SHA256).Hash -eq '582d7078df9e99062d19a7dd31b8d1742319932c4a9ff8928b67947746b88071'
+  (Get-FileHash .\Vireo-Setup-0.20.0.exe -Algorithm SHA256).Hash -eq '699a24cb53dc00e196c5319e1c1a6589ab64eb548c0b460ef2f7bf2440b5ba7b'
   ```
 
 - **Verify build provenance** (with [GitHub CLI](https://cli.github.com/)):
 
   ```powershell
-  gh attestation verify Vireo-Setup-0.19.0.exe --repo Cosmos-0118/vireo
+  gh attestation verify Vireo-Setup-0.20.0.exe --repo Cosmos-0118/vireo
   ```
 <!-- release-integrity:end -->
 
