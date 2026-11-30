@@ -10,7 +10,7 @@
     "bench": "rolldown bench/perf.bench.ts -f esm --platform node -d .bench-out && node .bench-out/perf.bench.js"
   },
   "dependencies": {
-    "@codemirror/commands": "^6.8.1",
+    "@codemirror/commands": "^6.11.2",
     "@codemirror/lang-cpp": "^6.0.3",
     "@codemirror/lang-css": "^6.3.1",
     "@codemirror/lang-go": "^6.0.1",
@@ -28,10 +28,10 @@
     "@codemirror/legacy-modes": "^6.5.5",
     "@codemirror/search": "^6.7.3",
     "@codemirror/state": "^6.5.2",
-    "@codemirror/view": "^6.36.5",
+    "@codemirror/view": "^6.44.2",
     "@fontsource-variable/inter": "^5.2.5",
     "@fontsource-variable/jetbrains-mono": "^5.2.5",
-    "@lezer/common": "^1.5.6",
+    "@lezer/common": "^1.5.7",
     "@lezer/highlight": "^1.2.1",
     "@phosphor-icons/react": "^2.1.10",
     "@xterm/addon-fit": "^0.11.0",
