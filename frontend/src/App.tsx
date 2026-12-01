@@ -10,6 +10,7 @@ import React, {
   useState,
 } from 'react';
 import {
+  AppWindow,
   Check,
   Crosshair,
   FolderGit2,
@@ -1969,6 +1970,15 @@ export function App() {
     }
   };
 
+  const handleNewWindow = async () => {
+    try {
+      await api.newWindow();
+      showToast('Opening a new window…');
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Failed to open a new window', true);
+    }
+  };
+
   const handleImportVsCodeTheme = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -2087,6 +2097,7 @@ export function App() {
   actionsRef.current = {
     quickOpen: () => setQuickOpenVisible((v) => !v),
     openFolder: () => void handlePickWorkspace(),
+    newWindow: () => void handleNewWindow(),
     newTerminal: () => {
       setNewShellCwd('');
       setShowTerminal(true);
@@ -2242,6 +2253,16 @@ export function App() {
               >
                 <FolderOpen size={15} />
               </button>
+              {nativeWindow && (
+                <button
+                  onClick={handleNewWindow}
+                  className="w-7 h-7 flex items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] shrink-0 cursor-pointer transition-colors"
+                  title={withShortcut('New Window', 'newWindow')}
+                  aria-label="New Window"
+                >
+                  <AppWindow size={15} />
+                </button>
+              )}
             </>
           )}
         </div>
@@ -2673,6 +2694,7 @@ export function App() {
                   { label: withShortcut('Quick Open', 'quickOpen'), onClick: () => setQuickOpenVisible(true), primary: true },
                   ...(gitStatus?.is_repo ? [{ label: 'Git Graph', onClick: () => openGraphTab() }] : []),
                   { label: 'Open Folder', onClick: handlePickWorkspace },
+                  ...(nativeWindow ? [{ label: withShortcut('New Window', 'newWindow'), onClick: handleNewWindow }] : []),
                   { label: withShortcut('Terminal', 'toggleTerminal'), onClick: () => setShowTerminal(true) },
                 ]}
               />

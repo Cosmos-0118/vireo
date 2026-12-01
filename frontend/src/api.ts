@@ -165,6 +165,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action }),
     }),
+  /** Opens another Vireo window (its own process), empty or on `path`. Desktop app only. */
+  newWindow: (path?: string) =>
+    jsonFetch<boolean>('/api/window/new', {
+      method: 'POST',
+      body: JSON.stringify(path ? { path } : {}),
+    }),
   /** Credential prompts from git/ssh (SSH key passphrase, HTTPS password) still awaiting the user. */
   askpassPending: () => jsonFetch<AskpassPrompt[]>('/api/askpass/pending'),
   /** Answer a credential prompt; `null` cancels it. */

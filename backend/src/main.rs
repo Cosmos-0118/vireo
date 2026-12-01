@@ -9,6 +9,7 @@ mod code_intel;
 mod conflicts;
 mod files;
 mod git;
+mod instance;
 mod jobobject;
 mod prefs;
 mod pty;
@@ -244,6 +245,36 @@ struct CliArgs {
     server_only: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct NewWindowReq {
+    /// Folder to open in the new window; none opens an empty window.
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// "New Window": starts another Vireo process (each window is its own process, with its own
+/// workspace, server and shells), optionally opening a folder in it.
+async fn new_window(
+    State(state): State<AppState>,
+    body: Option<Json<NewWindowReq>>,
+) -> Result<Json<bool>, (StatusCode, String)> {
+    if state.main_window.get().is_none() {
+        return Err((StatusCode::BAD_REQUEST, "New windows need the Vireo desktop app.".into()));
+    }
+    let folder = body
+        .and_then(|Json(b)| b.path)
+        .map(|p| PathBuf::from(p.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = &folder {
+        if !dir.is_dir() {
+            return Err((StatusCode::BAD_REQUEST, format!("Not a folder: {}", dir.display())));
+        }
+    }
+    instance::spawn_window(folder.as_deref())
+        .map(|()| Json(true))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Could not open a new window: {e}")))
+}
+
 fn parse_args() -> CliArgs {
     let args: Vec<String> = std::env::args().collect();
     let mut port: u16 = std::env::var("VIREO_PORT")
@@ -252,6 +283,8 @@ fn parse_args() -> CliArgs {
         .unwrap_or(0); // 0 = pick any free local port automatically
     let mut dir: Option<PathBuf> = None;
     let mut server_only = false;
+    // "New Window": start empty instead of reopening the last folder.
+    let mut new_window = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -268,6 +301,10 @@ fn parse_args() -> CliArgs {
             }
             "--server-only" => {
                 server_only = true;
+                i += 1;
+            }
+            "--new-window" => {
+                new_window = true;
                 i += 1;
             }
             arg if !arg.starts_with('-') && dir.is_none() => {
@@ -291,7 +328,7 @@ fn parse_args() -> CliArgs {
     // never used as a workspace. Without an explicit folder the desktop app reopens the last one
     // it had open; otherwise the path stays empty ("no workspace") and the user opens one from
     // the UI. Server-only mode stays explicit.
-    if dir.is_none() && !server_only {
+    if dir.is_none() && !server_only && !new_window {
         dir = state::load_last_workspace();
     }
     let Some(workspace) = dir else {
@@ -339,6 +376,7 @@ fn build_router(
         .route("/api/prefs/bootstrap.js", get(prefs::bootstrap_js))
         .route("/api/window/zoom", post(set_window_zoom))
         .route("/api/window/control", post(window_control))
+        .route("/api/window/new", post(new_window))
         .route("/api/usage", get(usage::get_usage))
         .route(
             "/api/workspace",
@@ -612,6 +650,7 @@ fn main() {
     let win_slot = main_window.clone();
     tauri::Builder::default()
         .setup(move |app| {
+            use tauri::Manager;
             let (bg_r, bg_g, bg_b) = prefs::initial_window_bg();
             let builder = tauri::WebviewWindowBuilder::new(
                 app,
@@ -621,6 +660,17 @@ fn main() {
             .title(ws_title)
             .inner_size(1440.0, 900.0)
             .min_inner_size(960.0, 620.0);
+            // A WebView2 profile of this process's own: a shared one would tie every other
+            // window's renderer to this process's lifetime (see `instance`).
+            let builder = match app
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .and_then(|base| instance::claim_webview_data_dir(&base))
+            {
+                Some(dir) => builder.data_directory(dir),
+                None => builder,
+            };
             // macOS keeps its native traffic lights (close/minimize/zoom, full screen, window
             // snapping) over the page's title bar; the page leaves room for them on the left.
             #[cfg(target_os = "macos")]

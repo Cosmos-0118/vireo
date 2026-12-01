@@ -10,6 +10,7 @@ import { removePref, setPref } from './prefs';
 export type ActionId =
   | 'quickOpen'
   | 'openFolder'
+  | 'newWindow'
   | 'newTerminal'
   | 'reopenTab'
   | 'openSettings'
@@ -52,6 +53,7 @@ export const ACTIONS: ActionDef[] = [
   // File
   { id: 'quickOpen', label: 'Open File (Quick Open: files, themes, tasks)', group: 'File', default: 'Mod+P' },
   { id: 'openFolder', label: 'Open Folder…', group: 'File', default: 'Mod+O' },
+  { id: 'newWindow', label: 'New Window', group: 'File', default: 'Mod+Shift+N' },
   { id: 'saveFile', label: 'Save File', group: 'File', default: 'Mod+S', alts: ['Mod+Shift+S'] },
   // General
   { id: 'openSettings', label: 'Open Settings', group: 'General', default: 'Mod+,' },
