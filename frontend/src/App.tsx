@@ -772,7 +772,8 @@ export function App() {
       a.binary === b.binary &&
       !!a.too_large === !!b.too_large &&
       a.modified === b.modified &&
-      a.original === b.original;
+      a.original === b.original &&
+      JSON.stringify(a.blobs) === JSON.stringify(b.blobs);
 
     let loadDiff: (() => Promise<GitDiffRes>) | null = null;
     if (activeTab.mode === 'diff') {

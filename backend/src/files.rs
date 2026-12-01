@@ -329,7 +329,7 @@ pub async fn read_file(
     }))
 }
 
-fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
+pub(crate) fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -360,7 +360,7 @@ fn is_viewer_path(p: &Path) -> bool {
 
 /// Real MIME type for what the webview renders itself (media, PDF, fonts, and SVG for Markdown
 /// previews); anything else is served as opaque bytes, so the webview never interprets it.
-fn raw_content_type(p: &Path) -> String {
+pub(crate) fn raw_content_type(p: &Path) -> String {
     let svg = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
     if svg || is_viewer_path(p) {
         let mime = mime_guess::from_path(p).first_or_octet_stream();

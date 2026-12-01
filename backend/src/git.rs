@@ -539,6 +539,29 @@ pub struct GitDiffRes {
     pub binary: bool,
     /// A side is over [`MAX_DIFF_BYTES`]: no text is sent (the viewer would not cope anyway).
     pub too_large: bool,
+    /// Where to fetch each side's bytes from, for binary / oversized files (images, media, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blobs: Option<DiffBlobs>,
+}
+
+/// The two sides of a non-text diff; a side is `None` when the file does not exist there
+/// (added / deleted files).
+#[derive(Serialize)]
+pub struct DiffBlobs {
+    pub original: Option<BlobRef>,
+    pub modified: Option<BlobRef>,
+}
+
+/// Locates one side's bytes: `rev` is `worktree` (served by `/api/files/raw`), `index`, or a git
+/// revision (served by `/api/git/blob`).
+#[derive(Serialize, Clone)]
+pub struct BlobRef {
+    pub rev: String,
+    pub path: String,
+    pub size: Option<u64>,
+    /// Working-tree mtime (ms), to version `/api/files/raw` URLs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
 }
 
 /// Largest side of a text diff that is sent to the viewer.
@@ -548,13 +571,35 @@ const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 enum DiffSide {
     Missing,
     Bytes(Vec<u8>),
-    TooLarge,
+    /// Over [`MAX_DIFF_BYTES`]; carries the real size.
+    TooLarge(u64),
+}
+
+/// Where a diff side lives (see [`BlobRef`]).
+struct BlobLoc {
+    rev: String,
+    path: String,
+    version: Option<u64>,
+}
+
+impl BlobLoc {
+    fn git(rev: impl Into<String>, path: &str) -> Self {
+        Self { rev: rev.into(), path: path.to_string(), version: None }
+    }
+
+    async fn worktree(full: Option<&Path>, path: &str) -> Self {
+        let version = match full {
+            Some(f) => tokio::fs::metadata(f).await.ok().map(|m| crate::files::mtime_ms(&m)),
+            None => None,
+        };
+        Self { rev: "worktree".into(), path: path.to_string(), version }
+    }
 }
 
 impl DiffSide {
     fn from_git(res: Result<(bool, Vec<u8>, String), String>) -> Self {
         match res {
-            Ok((true, b, _)) if b.len() > MAX_DIFF_BYTES => Self::TooLarge,
+            Ok((true, b, _)) if b.len() > MAX_DIFF_BYTES => Self::TooLarge(b.len() as u64),
             Ok((true, b, _)) => Self::Bytes(b),
             _ => Self::Missing,
         }
@@ -564,7 +609,7 @@ impl DiffSide {
     async fn from_file(full: Option<PathBuf>) -> Self {
         let Some(full) = full else { return Self::Missing };
         match tokio::fs::metadata(&full).await {
-            Ok(m) if m.len() > MAX_DIFF_BYTES as u64 => Self::TooLarge,
+            Ok(m) if m.len() > MAX_DIFF_BYTES as u64 => Self::TooLarge(m.len()),
             Ok(_) => tokio::fs::read(&full).await.map_or(Self::Missing, Self::Bytes),
             Err(_) => Self::Missing,
         }
@@ -574,19 +619,46 @@ impl DiffSide {
         matches!(self, Self::Bytes(b) if is_binary_bytes(b))
     }
 
+    fn is_too_large(&self) -> bool {
+        matches!(self, Self::TooLarge(_))
+    }
+
+    fn size(&self) -> Option<u64> {
+        match self {
+            Self::Bytes(b) => Some(b.len() as u64),
+            Self::TooLarge(n) => Some(*n),
+            Self::Missing => None,
+        }
+    }
+
     fn into_text(self) -> String {
         match self {
             Self::Bytes(b) => utf8_owned(b),
             _ => String::new(),
         }
     }
+
+    fn blob_ref(&self, loc: BlobLoc) -> Option<BlobRef> {
+        (!matches!(self, Self::Missing))
+            .then(|| BlobRef { rev: loc.rev, path: loc.path, size: self.size(), version: loc.version })
+    }
 }
 
-/// The response for two diff sides: binary and oversized files carry no text.
-fn diff_res(path: String, staged: bool, original: DiffSide, modified: DiffSide) -> GitDiffRes {
+/// The response for two diff sides: binary and oversized files carry no text, only where to
+/// fetch each side from.
+fn diff_res(
+    path: String,
+    staged: bool,
+    (original, orig_loc): (DiffSide, BlobLoc),
+    (modified, mod_loc): (DiffSide, BlobLoc),
+) -> GitDiffRes {
     let binary = original.is_binary() || modified.is_binary();
-    let too_large = !binary && (matches!(original, DiffSide::TooLarge) || matches!(modified, DiffSide::TooLarge));
+    let too_large = !binary && (original.is_too_large() || modified.is_too_large());
     let text = binary || too_large;
+    let blobs = text.then(|| DiffBlobs {
+        original: original.blob_ref(orig_loc),
+        modified: modified.blob_ref(mod_loc),
+    });
     GitDiffRes {
         path,
         staged,
@@ -595,6 +667,7 @@ fn diff_res(path: String, staged: bool, original: DiffSide, modified: DiffSide) 
         patch: String::new(),
         binary,
         too_large,
+        blobs,
     }
 }
 
@@ -1666,21 +1739,35 @@ async fn compute_diff(
             run_git_bytes(ws, &head_args),
             run_git_bytes(ws, &idx_args),
         );
-        return Ok(diff_res(rel, staged, DiffSide::from_git(orig_res), DiffSide::from_git(mod_res)));
+        let orig_loc = BlobLoc::git("HEAD", &rel);
+        let mod_loc = BlobLoc::git("index", &rel);
+        return Ok(diff_res(
+            rel,
+            staged,
+            (DiffSide::from_git(orig_res), orig_loc),
+            (DiffSide::from_git(mod_res), mod_loc),
+        ));
     }
     // Compare index (if file is staged too, VS Code compares index vs working tree) or HEAD vs working tree.
     let idx_spec = format!(":{}", rel);
     let idx_args = ["show", idx_spec.as_str()];
     let safe_full = resolve_safe_path(ws, &rel).ok();
-    let (idx_res, wt) = tokio::join!(run_git_bytes(ws, &idx_args), DiffSide::from_file(safe_full));
-    let original = match DiffSide::from_git(idx_res) {
+    let (idx_res, wt, wt_loc) = tokio::join!(
+        run_git_bytes(ws, &idx_args),
+        DiffSide::from_file(safe_full.clone()),
+        BlobLoc::worktree(safe_full.as_deref(), &rel),
+    );
+    let (original, orig_loc) = match DiffSide::from_git(idx_res) {
         DiffSide::Missing => {
             let head_spec = format!("HEAD:{}", rel);
-            DiffSide::from_git(run_git_bytes(ws, &["show", &head_spec]).await)
+            (
+                DiffSide::from_git(run_git_bytes(ws, &["show", &head_spec]).await),
+                BlobLoc::git("HEAD", &rel),
+            )
         }
-        side => side,
+        side => (side, BlobLoc::git("index", &rel)),
     };
-    Ok(diff_res(rel, staged, original, wt))
+    Ok(diff_res(rel, staged, (original, orig_loc), (wt, wt_loc)))
 }
 
 /// Pre-warms git status, branches, commit log, and the first modified file's diff in parallel
@@ -2494,7 +2581,85 @@ pub async fn get_commit_diff(
         run_git_bytes(&ws, &orig_args),
         run_git_bytes(&ws, &mod_args),
     );
-    Ok(Json(diff_res(rel, false, DiffSide::from_git(orig_res), DiffSide::from_git(mod_res))))
+    let orig_loc = BlobLoc::git(parent_ref, &old_rel);
+    let mod_loc = BlobLoc::git(hash, &rel);
+    Ok(Json(diff_res(
+        rel,
+        false,
+        (DiffSide::from_git(orig_res), orig_loc),
+        (DiffSide::from_git(mod_res), mod_loc),
+    )))
+}
+
+#[derive(Deserialize)]
+pub struct BlobQuery {
+    pub rev: String,
+    pub path: String,
+}
+
+/// Largest blob `/api/git/blob` will buffer and serve.
+const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Streams one committed / staged file version (`rev` = a git revision or `index`) for the image
+/// and media diff views. Content-addressed: the blob's hash is the ETag, so unchanged versions
+/// are revalidated with a 304 instead of being re-sent.
+pub async fn get_blob(
+    State(state): State<AppState>,
+    Query(q): Query<BlobQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    use axum::http::header;
+    let ws = state.workspace_path().await;
+    let rev = validate_git_ref_arg(&q.rev)?;
+    let path = q.path.replace('\\', "/");
+    if path.is_empty() || path.contains(['\0', '\n', '\r']) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid path".to_string()));
+    }
+    let spec = if rev == "index" { format!(":{path}") } else { format!("{rev}:{path}") };
+    let internal = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
+    let not_found = || (StatusCode::NOT_FOUND, "No such file in that revision".to_string());
+
+    let (ok, out, _) = run_git(&ws, &["rev-parse", "--verify", "--quiet", &spec]).await.map_err(internal)?;
+    let sha = out.trim().to_string();
+    if !ok || sha.is_empty() {
+        return Err(not_found());
+    }
+    let etag = format!("\"{sha}\"");
+    let content_type = crate::files::raw_content_type(Path::new(&path));
+    let builder = axum::response::Response::builder()
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::ETAG, &etag)
+        .header(header::CACHE_CONTROL, "private, no-cache");
+    let builder = if content_type == "application/pdf" {
+        builder.header(header::X_FRAME_OPTIONS, "SAMEORIGIN")
+    } else {
+        builder.header(header::CONTENT_SECURITY_POLICY, "sandbox")
+    };
+    let fresh = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim().trim_start_matches("W/") == etag));
+    if fresh {
+        return Ok(builder.status(StatusCode::NOT_MODIFIED).body(axum::body::Body::empty()).unwrap());
+    }
+
+    let (ok, size, _) = run_git(&ws, &["cat-file", "-s", &sha]).await.map_err(internal)?;
+    if !ok {
+        return Err(not_found());
+    }
+    if size.trim().parse::<u64>().map_or(true, |n| n > MAX_BLOB_BYTES) {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "File too large to preview".to_string()));
+    }
+    let (ok, bytes, err) = run_git_bytes(&ws, &["cat-file", "blob", &sha]).await.map_err(internal)?;
+    if !ok {
+        return Err((StatusCode::NOT_FOUND, err));
+    }
+    Ok(builder
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(axum::body::Body::from(bytes))
+        .unwrap())
 }
 
 pub async fn get_commit_patch(
@@ -2548,8 +2713,13 @@ pub async fn compare_diff(
     let orig_spec = format!("{}:{}", base, old_rel);
     let safe_full = resolve_safe_path(&ws, &rel).ok();
     let show_args = ["show", orig_spec.as_str()];
-    let (orig_res, wt) = tokio::join!(run_git_bytes(&ws, &show_args), DiffSide::from_file(safe_full));
-    Ok(Json(diff_res(rel, false, DiffSide::from_git(orig_res), wt)))
+    let (orig_res, wt, wt_loc) = tokio::join!(
+        run_git_bytes(&ws, &show_args),
+        DiffSide::from_file(safe_full.clone()),
+        BlobLoc::worktree(safe_full.as_deref(), &rel),
+    );
+    let orig_loc = BlobLoc::git(base, &old_rel);
+    Ok(Json(diff_res(rel, false, (DiffSide::from_git(orig_res), orig_loc), (wt, wt_loc))))
 }
 
 pub async fn cherry_pick(
@@ -3070,6 +3240,33 @@ pub async fn open_external(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_diff_carries_blob_refs_for_each_existing_side() {
+        let png = vec![0x89, b'P', b'N', b'G', 0, 1, 2];
+        let res = diff_res(
+            "a/logo.png".into(),
+            false,
+            (DiffSide::Bytes(png.clone()), BlobLoc::git("HEAD", "a/logo.png")),
+            (DiffSide::Missing, BlobLoc::git("index", "a/logo.png")),
+        );
+        assert!(res.binary && res.original.is_empty() && res.modified.is_empty());
+        let blobs = res.blobs.expect("binary diffs list their blobs");
+        let before = blobs.original.expect("existing side");
+        assert_eq!((before.rev.as_str(), before.size), ("HEAD", Some(png.len() as u64)));
+        assert!(blobs.modified.is_none(), "deleted side has no blob");
+    }
+
+    #[test]
+    fn text_diff_has_no_blob_refs() {
+        let res = diff_res(
+            "a.txt".into(),
+            false,
+            (DiffSide::Bytes(b"a\n".to_vec()), BlobLoc::git("HEAD", "a.txt")),
+            (DiffSide::Bytes(b"b\n".to_vec()), BlobLoc::git("index", "a.txt")),
+        );
+        assert!(res.blobs.is_none() && res.modified == "b\n");
+    }
 
     #[test]
     fn git_command_refuses_program_overrides() {

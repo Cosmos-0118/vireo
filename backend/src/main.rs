@@ -366,6 +366,7 @@ fn build_router(
         .route("/api/update/install", post(update::install))
         .route("/api/git/status", get(git::get_status))
         .route("/api/git/diff", get(git::get_diff))
+        .route("/api/git/blob", get(git::get_blob))
         .route("/api/git/stage", post(git::stage_files))
         .route("/api/git/unstage", post(git::unstage_files))
         .route("/api/git/discard", post(git::discard_file))

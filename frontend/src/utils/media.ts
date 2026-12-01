@@ -33,6 +33,12 @@ export const isCsvPath = (path: string) => ['csv', 'tsv', 'tab'].includes(ext(pa
 export const rawUrl = (path: string, version?: number) =>
   `/api/files/raw?path=${encodeURIComponent(path)}${version ? `&v=${version}` : ''}`;
 
+/** Bytes of one diff side: the working tree streams from `/api/files/raw`, anything else from git. */
+export const blobUrl = (b: { rev: string; path: string; version?: number }) =>
+  b.rev === 'worktree'
+    ? rawUrl(b.path, b.version)
+    : `/api/git/blob?rev=${encodeURIComponent(b.rev)}&path=${encodeURIComponent(b.path)}`;
+
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   const units = ['KB', 'MB', 'GB', 'TB'];

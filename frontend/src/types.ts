@@ -215,6 +215,16 @@ export interface GitDiffRes {
   binary: boolean;
   /** A side is too big to diff in the viewer; `original` / `modified` are empty. */
   too_large?: boolean;
+  /** For binary / oversized files: where each side's bytes can be fetched (null = no such side). */
+  blobs?: { original: BlobRef | null; modified: BlobRef | null };
+}
+
+export interface BlobRef {
+  /** `worktree`, `index`, or a git revision. */
+  rev: string;
+  path: string;
+  size: number | null;
+  version?: number;
 }
 
 export interface GitRef {

@@ -1,5 +1,6 @@
-import { Binary, Equals, GitDiff } from '@phosphor-icons/react';
+import { Equals, GitDiff } from '@phosphor-icons/react';
 import { EmptyState, EmptyStateButton } from './ui/EmptyState';
+import { MediaDiff } from './MediaDiff';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { diffLines } from 'diff';
 import { computeChangedRanges, type CharRange } from '../utils/wordDiff';
@@ -1681,23 +1682,8 @@ ${hunk.excerpt.slice(0, 3500)}
       </div>
 
       {/* Diff Body + VS Code Overview Ruler */}
-      {diff.too_large ? (
-        <EmptyState
-          size="lg"
-          icon={Binary}
-          title="File too large to diff"
-          description={<span className="font-mono text-[11.5px]">{diff.path}</span>}
-          action={<EmptyStateButton onClick={onSwitchToCode}>Open file</EmptyStateButton>}
-          className="flex-1"
-        />
-      ) : diff.binary ? (
-        <EmptyState
-          size="lg"
-          icon={Binary}
-          title="Binary file changed"
-          description="There's no text preview for this file type."
-          className="flex-1"
-        />
+      {diff.too_large || diff.binary ? (
+        <MediaDiff diff={diff} onOpenFile={onSwitchToCode} />
       ) : computed.adds === 0 && computed.dels === 0 ? (
         <EmptyState
           size="lg"
