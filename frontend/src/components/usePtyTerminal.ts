@@ -566,7 +566,7 @@ export function usePtyTerminal(
           sid: sessionKey,
         });
         if (cmd) params.set('cmd', cmd);
-        if (cmd && options.once) params.set('once', '1');
+        if (cmd && options.once) params.set('once', 'true');
         if (options.cwd) params.set('cwd', options.cwd);
         if (options.env && Object.keys(options.env).length > 0)
           params.set('env', JSON.stringify(options.env));

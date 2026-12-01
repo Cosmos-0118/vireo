@@ -51,10 +51,22 @@ pub struct PtyQuery {
     pub env: Option<String>,
     /// Hold the session without streaming it: the client's tab exists but its emulator was
     /// freed. Keeps the shell from being reaped as detached and reports its exit; never spawns.
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub parked: Option<bool>,
     /// Run `cmd` and end the session when it finishes (Run tasks), instead of leaving an
     /// interactive shell behind. The close frame then carries the exit code.
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub once: Option<bool>,
+}
+
+/// Query flags arrive as strings; accept `1`/`true`/`yes`/`on` instead of rejecting the whole
+/// WebSocket upgrade (a 400 there looks like a dropped backend to the client).
+fn lenient_bool<'de, D>(d: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(d)?;
+    Ok(raw.map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")))
 }
 
 /// Per-session spawn options beyond the shell command: sub-directory and environment.
@@ -1664,7 +1676,10 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
             let _ = tx
                 .send(Message::Text(format!("\r\n[{}]\r\n", e).into()))
                 .await;
-            let _ = tx.close().await;
+            // A clean close: a spawn failure must not look like a dropped backend and be retried.
+            let _ = tx
+                .send(Message::Close(Some(CloseFrame { code: 1000, reason: "exited:1".into() })))
+                .await;
             return;
         }
         Err(_) => return,
