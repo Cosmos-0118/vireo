@@ -775,7 +775,8 @@ fn build_windows_shell(
 
     let utf8_init = "[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)";
 
-    if let Some(custom) = custom_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+    let wrapped = custom_cmd.map(crate::tasks::shell_command);
+    if let Some(custom) = wrapped.as_deref().filter(|s| !s.is_empty()) {
         if !once {
             c.arg("-NoExit");
         }

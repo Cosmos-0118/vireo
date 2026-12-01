@@ -2830,6 +2830,7 @@ export function App() {
                 }
               >
                 <CodeEditor
+                  workspacePath={workspace.path}
                   path={activeTab.path}
                   content={fileData && fileData.path === activeTab.path ? fileData.content : ''}
                   binary={fileData && fileData.path === activeTab.path ? fileData.binary : false}

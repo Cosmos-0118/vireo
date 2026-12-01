@@ -962,6 +962,54 @@ pub async fn get_tasks(State(state): State<AppState>) -> Json<TasksRes> {
     Json(res)
 }
 
+const PS_SCRIPT_PREFIX: &str = "powershell -NoProfile -ExecutionPolicy Bypass -File";
+
+/// Splits off the first shell word of `s` (honouring one pair of quotes) and returns it with
+/// the quotes kept, plus the remainder.
+fn split_first_word(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    let end = match s.chars().next() {
+        Some(q @ ('"' | '\'')) => s[1..].find(q).map(|i| i + 2).unwrap_or(s.len()),
+        _ => s.find(char::is_whitespace).unwrap_or(s.len()),
+    };
+    (&s[..end], &s[end..])
+}
+
+/// Makes a task command runnable on the current shell. On Windows a `.ps1` script is wrapped as
+/// `powershell -NoProfile -ExecutionPolicy Bypass -File <script> [args]`, because PowerShell
+/// treats a bare `./x.ps1` as a document to open under some hosts and is subject to the
+/// execution policy. Idempotent: commands already launched through powershell/pwsh/cmd, compound
+/// commands (`|`, `;`, `&&`, redirects) and every other kind of command are returned unchanged.
+pub fn shell_command(command: &str) -> String {
+    build_shell_command(command, cfg!(windows))
+}
+
+fn build_shell_command(command: &str, windows: bool) -> String {
+    let cmd = command.trim();
+    if !windows || cmd.is_empty() {
+        return cmd.to_string();
+    }
+    // Allow the call operator form (`& ./x.ps1`) that PowerShell users type.
+    let body = cmd.strip_prefix('&').map(str::trim_start).unwrap_or(cmd);
+    let (first, rest) = split_first_word(body);
+    let bare = first.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+    let bare = bare.rsplit(['/', '\\']).next().unwrap_or(&bare);
+    if matches!(bare, "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "cmd" | "cmd.exe") {
+        return cmd.to_string();
+    }
+    if !first.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase().ends_with(".ps1") {
+        return cmd.to_string();
+    }
+    if rest.contains(['|', ';', '&', '<', '>']) {
+        return cmd.to_string();
+    }
+    let rest = rest.trim();
+    if rest.is_empty() {
+        format!("{PS_SCRIPT_PREFIX} {first}")
+    } else {
+        format!("{PS_SCRIPT_PREFIX} {first} {rest}")
+    }
+}
 #[derive(Deserialize)]
 pub struct SaveTaskReq {
     pub id: Option<String>,
@@ -1018,7 +1066,8 @@ pub async fn save_custom_task(
     Json(req): Json<SaveTaskReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let name = req.name.trim();
-    let command = req.command.trim();
+    let command = shell_command(&req.command);
+    let command = command.as_str();
     if name.is_empty() || command.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Name and command are required".into()));
     }
@@ -1186,6 +1235,49 @@ mod tests {
         let b = res.tasks.iter().find(|t| t.id == "custom:b").unwrap();
         assert_eq!(b.depends_on, vec!["custom:a".to_string()]);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn wraps_ps1_scripts_on_windows() {
+        let want = "powershell -NoProfile -ExecutionPolicy Bypass -File ./build.ps1";
+        assert_eq!(build_shell_command("./build.ps1", true), want);
+        assert_eq!(build_shell_command("  .\\build.ps1  ", true), want.replace("./build.ps1", ".\\build.ps1"));
+        assert_eq!(build_shell_command("& ./build.ps1", true), want);
+        assert_eq!(build_shell_command("./BUILD.PS1", true), want.replace("build.ps1", "BUILD.PS1"));
+        assert_eq!(
+            build_shell_command("\"./my scripts/b.ps1\" -Release -Name x", true),
+            "powershell -NoProfile -ExecutionPolicy Bypass -File \"./my scripts/b.ps1\" -Release -Name x"
+        );
+    }
+
+    #[test]
+    fn does_not_double_wrap_or_touch_other_commands() {
+        let wrapped = "powershell -NoProfile -ExecutionPolicy Bypass -File ./build.ps1";
+        assert_eq!(build_shell_command(wrapped, true), wrapped);
+        assert_eq!(build_shell_command(&build_shell_command("./build.ps1", true), true), wrapped);
+        for same in [
+            "pwsh -File ./build.ps1",
+            "powershell.exe -Command ./build.ps1",
+            "cmd /c build.ps1",
+            "./build.bat",
+            "build.cmd /x",
+            "bash ./run.sh",
+            "./run.sh",
+            "npm run dev",
+            "cargo test -p vireo",
+            "./a.ps1 && ./b.ps1",
+            "./a.ps1 | Out-Null",
+            "echo hi; ./a.ps1",
+        ] {
+            assert_eq!(build_shell_command(same, true), same, "{same}");
+        }
+    }
+
+    #[test]
+    fn leaves_everything_alone_off_windows() {
+        assert_eq!(build_shell_command(" ./build.ps1 ", false), "./build.ps1");
+        assert_eq!(build_shell_command("./run.sh", false), "./run.sh");
+        assert_eq!(build_shell_command("", true), "");
     }
 }
 

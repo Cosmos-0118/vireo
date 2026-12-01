@@ -4,6 +4,7 @@ import React, { Suspense, useEffect, useRef, useState } from 'react';
 import {
   Annotation,
   Compartment,
+  EditorSelection,
   EditorState,
   Extension,
   RangeSet,
@@ -24,6 +25,8 @@ import {
   lineNumbers,
   highlightActiveLine,
   highlightActiveLineGutter,
+  drawSelection,
+  dropCursor,
 } from '@codemirror/view';
 import { diffLines, diffWordsWithSpace } from 'diff';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
@@ -66,9 +69,26 @@ const ImageViewer = React.lazy(() => import('./FileViewer').then((m) => ({ defau
 const CsvPreview = React.lazy(() => import('./SheetViewer').then((m) => ({ default: m.CsvPreview })));
 import type { LiteTheme } from '../themes';
 import { clearEditorStatus, publishEditorStatus } from '../editorStatus';
+import { loadSelection, saveSelection, type SavedSelection } from '../editorState';
 import { isCsvPath, isSvgPath } from '../utils/media';
 
+/** Snapshot of every selection range (multi-cursor included) for carrying / persisting. */
+function selectionOf(state: EditorState): SavedSelection {
+  const sel = state.selection;
+  return { ranges: sel.ranges.map((r) => [r.anchor, r.head] as [number, number]), main: sel.mainIndex };
+}
+
+function toEditorSelection(sel: SavedSelection, docLength: number): EditorSelection {
+  const c = (n: number) => Math.min(n, docLength);
+  return EditorSelection.create(
+    sel.ranges.map(([a, h]) => EditorSelection.range(c(a), c(h))),
+    Math.min(sel.main, sel.ranges.length - 1)
+  );
+}
+
 interface CodeEditorProps {
+  /** Workspace root, so cursor state is remembered per workspace + file. */
+  workspacePath?: string;
   path: string;
   content: string;
   binary?: boolean;
@@ -505,6 +525,7 @@ function langExtension(path: string, theme: LiteTheme): Extension[] {
 }
 
 export const CodeEditor: React.FC<CodeEditorProps> = ({
+  workspacePath,
   path,
   content,
   binary,
@@ -536,7 +557,9 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   const [liveAt, setLiveAt] = useState(0);
   // `doc` only when there are unsaved edits: a clean file reloads from `content`, so an unmounted
   // editor doesn't keep a copy of the last file it showed.
-  const carryRef = useRef<{ path: string; doc: string | null; anchor: number } | null>(null);
+  const carryRef = useRef<{ path: string; doc: string | null; sel: SavedSelection } | null>(null);
+  const workspaceRef = useRef(workspacePath);
+  workspaceRef.current = workspacePath;
   const contentRef = useRef(content);
   contentRef.current = content;
   const reviewHandlersRef = useRef<ReviewHandlers | null>(null);
@@ -649,6 +672,15 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     const carriedRef = carryRef.current && carryRef.current.path === path ? carryRef.current : null;
     const carried = carriedRef?.doc != null ? { ...carriedRef, doc: carriedRef.doc } : null;
     carryRef.current = null;
+    const initialDoc = carried ? carried.doc : normalizeNewlines(contentRef.current);
+    // Selection to restore: the one carried across a theme change, else the one saved for this
+    // file. Not while the loading placeholder is shown (the real length is unknown yet; restored
+    // when the text arrives) and not when an explicit jump-to-line wins.
+    const restore: SavedSelection | null =
+      carriedRef?.sel ??
+      (!loading && !jumpToLine && workspaceRef.current
+        ? loadSelection(workspaceRef.current, path, initialDoc.length)
+        : null);
 
     const reviewField = makeReviewField(reviewHandlersRef);
     reviewFieldRef.current = reviewField;
@@ -702,14 +734,16 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       );
     };
     const state = EditorState.create({
-      doc: carried ? carried.doc : normalizeNewlines(contentRef.current),
-      selection: carriedRef
-        ? { anchor: Math.min(carriedRef.anchor, (carried ? carried.doc : normalizeNewlines(contentRef.current)).length) }
-        : undefined,
+      doc: initialDoc,
+      selection: restore ? toEditorSelection(restore, initialDoc.length) : undefined,
       extensions: [
         flashField,
         reviewField,
         reviewDebounce,
+        // Draw caret + selection ourselves: without this CodeMirror falls back to the browser's
+        // native caret, which cannot show multiple cursors (Mod-d) and ignores the app theme.
+        drawSelection(),
+        dropCursor(),
         lineNumbers(),
         gutter({
           class: 'cm-review-gutter',
@@ -737,7 +771,13 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         langCompartment.of(langExtension(path, theme)),
         syntaxHighlighting(buildHighlightStyle(theme)),
         EditorView.updateListener.of((u) => {
-          if (u.selectionSet || u.docChanged) publishStatus(u.view);
+          if (u.selectionSet || u.docChanged) {
+            publishStatus(u.view);
+            // Only a view holding the file's real text may overwrite the saved cursor.
+            if (readyRef.current && workspaceRef.current) {
+              saveSelection(workspaceRef.current, path, selectionOf(u.state));
+            }
+          }
           if (u.docChanged && !u.transactions.some((t) => t.annotation(externalChange))) {
             setDirty(true);
           }
@@ -783,6 +823,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     });
     viewRef.current = view;
     publishStatus(view);
+    if (restore) view.dispatch({ effects: EditorView.scrollIntoView(view.state.selection.main.head, { y: 'center' }) });
     // Grammars load on demand: paint plain text now, then attach the language once its chunk arrives.
     if (!getLanguageSupport(path)) {
       void loadLanguageForPath(path).then(() => {
@@ -803,10 +844,12 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
 
     return () => {
       disposed = true;
+      const sel = selectionOf(view.state);
+      if (readyRef.current && workspaceRef.current) saveSelection(workspaceRef.current, path, sel);
       carryRef.current = {
         path,
         doc: dirtyRef.current ? view.state.doc.toString() : null,
-        anchor: view.state.selection.main.anchor,
+        sel,
       };
       view.destroy();
       viewRef.current = null;
@@ -831,9 +874,15 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         if (cur !== next) setPendingExternal(next);
         return;
       }
-      if (cur !== next) {
+      // Read the saved cursor before the replace below: that transaction is itself a selection
+      // change and would otherwise overwrite the saved state with the placeholder's position 0.
+      const saved =
+        !jumpToLine && workspaceRef.current ? loadSelection(workspaceRef.current, path, next.length) : null;
+      if (cur !== next || saved) {
         view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: next },
+          changes: cur !== next ? { from: 0, to: view.state.doc.length, insert: next } : undefined,
+          selection: saved ? toEditorSelection(saved, next.length) : undefined,
+          effects: saved ? EditorView.scrollIntoView(saved.ranges[saved.main][1], { y: 'center' }) : undefined,
           // Replacing the loading placeholder is not an edit: undo must not bring it back.
           annotations: [externalChange.of(true), Transaction.addToHistory.of(false)],
         });

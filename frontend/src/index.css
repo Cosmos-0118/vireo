@@ -158,6 +158,19 @@ svg.lucide {
   line-height: 1.65;
 }
 
+/* Caret + selection (drawSelection layers). Theme-driven; CodeMirror's defaults are black. */
+.cm-editor .cm-cursor,
+.cm-editor .cm-dropCursor {
+  border-left: 2px solid var(--accent) !important;
+  margin-left: -1px;
+}
+.cm-editor .cm-selectionBackground {
+  background: color-mix(in srgb, var(--accent) 22%, transparent) !important;
+}
+.cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  background: color-mix(in srgb, var(--accent) 38%, transparent) !important;
+}
+
 .cm-gutters {
   background: var(--bg-base) !important;
   color: var(--text-dim) !important;

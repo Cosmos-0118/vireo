@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { TaskItem } from '../types';
+import { setPref } from '../prefs';
 
 /** Per-workspace, per-machine task state: pinned default, run history, personal tasks. */
 export interface TaskPrefs {
@@ -39,11 +40,8 @@ export function useTaskPrefs(workspacePath: string) {
       setPrefs((prev) => {
         const next = fn(prev);
         if (workspacePath) {
-          try {
-            localStorage.setItem(storageKey(workspacePath), JSON.stringify(next));
-          } catch {
-            /* storage full or unavailable: keep in-memory state */
-          }
+          // Through the central prefs store: localStorage mirror + the backend's atomic file.
+          setPref(storageKey(workspacePath), JSON.stringify(next), { debounceMs: 300 });
         }
         return next;
       });

@@ -17,7 +17,8 @@ pub type PrefsMap = BTreeMap<String, Option<String>>;
 pub const BOOTSTRAP_TAG: &str = r#"<script src="/api/prefs/bootstrap.js"></script>"#;
 const THEME_META_KEY: &str = "vireo-theme-meta";
 const DEFAULT_WINDOW_BG: (u8, u8, u8) = (27, 28, 31);
-const MAX_KEY_LEN: usize = 128;
+/// Some keys embed a workspace path (`vireo-tasks::<path>`), so leave room for long ones.
+const MAX_KEY_LEN: usize = 512;
 
 static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static PREFS_CACHE: OnceLock<Mutex<Option<PrefsMap>>> = OnceLock::new();
@@ -98,11 +99,95 @@ fn is_valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_LEN && !key.chars().any(|c| c.is_control())
 }
 
-fn load_from(path: &Path) -> PrefsMap {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+/// On-disk schema version. v1 was the bare `{key: value|null}` map; v2 wraps it as
+/// `{"version": 2, "prefs": {..}}` so later changes can migrate instead of guessing.
+const SCHEMA_VERSION: u64 = 2;
+
+/// Version of a parsed document: an explicit numeric `version`, otherwise legacy v1.
+fn doc_version(doc: &serde_json::Value) -> u64 {
+    doc.get("version").and_then(|v| v.as_u64()).unwrap_or(1)
+}
+
+/// One step per version bump, applied in order until the document is current.
+fn migrate_step(doc: serde_json::Value, from: u64) -> Option<serde_json::Value> {
+    match from {
+        1 => Some(serde_json::json!({ "version": 2, "prefs": doc })),
+        _ => None,
+    }
+}
+
+/// Parses a prefs file of any known version. Anything unreadable (not JSON, not an object, an
+/// unknown shape) yields defaults; a single malformed entry is dropped without losing the rest.
+fn parse_prefs(raw: &str) -> PrefsMap {
+    let raw = raw.trim_start_matches('\u{feff}');
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(raw) else {
         return PrefsMap::new();
     };
-    serde_json::from_str::<PrefsMap>(&raw).unwrap_or_default()
+    if !doc.is_object() {
+        return PrefsMap::new();
+    }
+    // A file written by a newer build is read best-effort as the current shape.
+    let mut version = doc_version(&doc).min(SCHEMA_VERSION);
+    while version < SCHEMA_VERSION {
+        match migrate_step(doc, version) {
+            Some(next) => doc = next,
+            None => return PrefsMap::new(),
+        }
+        version += 1;
+    }
+    let Some(entries) = doc.get("prefs").and_then(|p| p.as_object()) else {
+        return PrefsMap::new();
+    };
+    entries
+        .iter()
+        .filter(|(k, _)| is_valid_key(k))
+        .filter_map(|(k, v)| match v {
+            serde_json::Value::String(s) => Some((k.clone(), Some(s.clone()))),
+            serde_json::Value::Null => Some((k.clone(), None)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn serialize_prefs(map: &PrefsMap) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec_pretty(&serde_json::json!({ "version": SCHEMA_VERSION, "prefs": map }))
+}
+
+fn load_from(path: &Path) -> PrefsMap {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_prefs(&raw),
+        Err(_) => PrefsMap::new(),
+    }
+}
+
+/// Writes `bytes` to a sibling temp file, flushes it to disk, then renames it over `path`, so a
+/// crash or power loss leaves either the old file or the new one, never a torn mix.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write temp prefs: {e}"));
+    }
+    // On Windows the target can be briefly held open by a reader or antivirus scan: retry the
+    // rename before giving up on atomicity.
+    let mut last = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+    }
+    let e = last.expect("rename was attempted");
+    let fallback = std::fs::write(path, bytes);
+    let _ = std::fs::remove_file(&tmp);
+    fallback.map_err(|fe| format!("persist prefs ({e}; fallback: {fe})"))
 }
 
 fn prefs_cache() -> &'static Mutex<Option<PrefsMap>> {
@@ -143,22 +228,8 @@ fn patch_at(path: &Path, req: PatchPrefsReq) -> Result<PrefsMap, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create prefs dir: {e}"))?;
     }
 
-    let bytes = serde_json::to_vec_pretty(&map).map_err(|e| format!("serialize prefs: {e}"))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-
-    if let Err(e) = std::fs::write(&tmp, &bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write temp prefs: {e}"));
-    }
-
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        // On Windows a concurrent reader can momentarily hold the target open; fall back to
-        // direct overwrite if atomic rename is rejected.
-        let fallback = std::fs::write(path, &bytes);
-        let _ = std::fs::remove_file(&tmp);
-        fallback.map_err(|fe| format!("persist prefs ({e}; fallback: {fe})"))?;
-    }
+    let bytes = serialize_prefs(&map).map_err(|e| format!("serialize prefs: {e}"))?;
+    write_atomic(path, &bytes)?;
 
     if prefs_file().as_deref() == Some(path) {
         *prefs_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map.clone());
@@ -391,6 +462,71 @@ mod tests {
         let reloaded = load_from(&path);
         assert_eq!(reloaded, merged);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn writes_versioned_envelope_and_reads_it_back() {
+        let path = temp_prefs_path("envelope");
+        let map = patch_at(
+            &path,
+            PatchPrefsReq { set: HashMap::from([("vireo-theme".into(), "nord".into())]), remove: vec![] },
+        )
+        .unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["version"], SCHEMA_VERSION);
+        assert_eq!(doc["prefs"]["vireo-theme"], "nord");
+        assert_eq!(load_from(&path), map);
+        let leftovers = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "temp file must be renamed away");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_legacy_flat_file_and_keeps_its_data() {
+        let path = temp_prefs_path("legacy");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"vireo-theme":"nord","vireo-zoom":null,"bad":7}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.get("vireo-theme"), Some(&Some("nord".into())));
+        assert_eq!(loaded.get("vireo-zoom"), Some(&None));
+        assert!(!loaded.contains_key("bad"), "non-string entries are dropped, not fatal");
+        // The next write upgrades the file in place.
+        patch_at(&path, PatchPrefsReq::default()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["version"], SCHEMA_VERSION);
+        assert_eq!(doc["prefs"]["vireo-theme"], "nord");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn corrupt_or_missing_files_fall_back_to_defaults() {
+        for raw in ["", "{", "not json", "[1,2]", "null", "\"x\"", "{\"version\":2}", "{\"version\":2,\"prefs\":[]}", "\u{0}\u{0}"] {
+            assert!(parse_prefs(raw).is_empty(), "{raw:?}");
+        }
+        assert!(load_from(Path::new("definitely/not/here/prefs.json")).is_empty());
+
+        let path = temp_prefs_path("corrupt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ torn wri").unwrap();
+        let map = patch_at(
+            &path,
+            PatchPrefsReq { set: HashMap::from([("k".into(), "v".into())]), remove: vec![] },
+        )
+        .unwrap();
+        assert_eq!(map.get("k"), Some(&Some("v".into())));
+        assert_eq!(load_from(&path), map, "a corrupt file is replaced by a valid one");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn newer_schema_versions_are_read_best_effort_and_bom_is_ignored() {
+        let newer = r#"{"version":99,"prefs":{"a":"1"},"future":{}}"#;
+        assert_eq!(parse_prefs(newer).get("a"), Some(&Some("1".into())));
+        let bom = "\u{feff}{\"version\":2,\"prefs\":{\"a\":\"1\"}}";
+        assert_eq!(parse_prefs(bom).get("a"), Some(&Some("1".into())));
     }
 
     #[test]
