@@ -4,6 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
+import { WebglAddon } from '@xterm/addon-webgl';
 import '@xterm/xterm/css/xterm.css';
 import { wsUrl } from '../api';
 import { isUsableDrag, readDrop, shellQuote, uploadDropped } from '../utils/dnd';
@@ -19,32 +20,61 @@ const FONT_FAMILY = `'${PRIMARY_FONT}', 'JetBrains Mono', 'Cascadia Code', ${NER
 const IS_WINDOWS = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
 
 /**
- * Debounce for the PTY resize only (ConPTY redraws the whole screen on every resize). The local
- * grid is re-fitted every frame so the terminal follows a dragged splitter smoothly.
+ * Debounce for the PTY resize only (ConPTY redraws the whole screen on every resize). Local
+ * terminal grid reflow is also throttled during drags to avoid reflowing 3000 lines at 60 Hz.
  */
-const PTY_RESIZE_DEBOUNCE_MS = 90;
+const PTY_RESIZE_DEBOUNCE_MS = 120;
+const LOCAL_RESIZE_THROTTLE_MS = 48;
 /** Never push a smaller grid than this to the PTY; a collapsed/hidden host measures ~2x1. */
 const MIN_COLS = 10;
 const MIN_ROWS = 3;
-/** Output bytes the terminal must finish writing before we ACK them (server pauses at 512 KiB in flight). */
-const ACK_STEP = 128 * 1024;
+/** Output bytes the terminal must finish writing before we ACK them (server pauses at 128 KiB). */
+const ACK_STEP = 32 * 1024;
+/** Flush coalesced binary frames immediately once buffered bytes reach this cap. */
+const WRITE_BATCH_MAX_BYTES = 64 * 1024;
 const MAX_RECONNECTS = 6;
+/** Instant wheel scrolling (matches VS Code default; avoids fighting WebGL/rAF updates). */
+const SMOOTH_SCROLL_MS = 0;
+/** WebGL context losses tolerated in a burst before falling back to the DOM renderer. */
+const MAX_WEBGL_RESTORES = 4;
+/** Keep up to 4 warm WebGL2 terminal contexts across tab switches (xterm shares the CharAtlas). */
+const MAX_WEBGL_POOL = 4;
+/** Delay before releasing WebGL contexts after the whole terminal dock is collapsed. */
+const WEBGL_HIDE_GRACE_MS = 5000;
+
+interface WebglPoolEntry {
+  id: number;
+  evict: () => void;
+}
+let nextWebglPoolId = 1;
+const webglPool: WebglPoolEntry[] = [];
+
+function touchWebglPool(entry: WebglPoolEntry): void {
+  const idx = webglPool.findIndex((e) => e.id === entry.id);
+  if (idx !== -1) webglPool.splice(idx, 1);
+  webglPool.push(entry);
+  while (webglPool.length > MAX_WEBGL_POOL) {
+    const oldest = webglPool.shift();
+    if (oldest && oldest.id !== entry.id) oldest.evict();
+  }
+}
+
+function removeFromWebglPool(id: number): void {
+  const idx = webglPool.findIndex((e) => e.id === id);
+  if (idx !== -1) webglPool.splice(idx, 1);
+}
+
 /**
- * Wheel scroll animation. xterm.js only animates physical mouse wheels (its wheel classifier
- * keeps trackpad/precision scrolling 1:1), so notched wheels glide instead of jumping 3 rows.
+ * Matches terminal-generated replies to VT queries (DA1/DA2, CPR/DSR, DECRPM, OSC 10/11/12 color
+ * reports). Dropped while replaying history so stale queries do not answer into the live shell,
+ * while real user keystrokes typed during replay are queued instead of discarded.
  */
-const SMOOTH_SCROLL_MS = 110;
-/** WebGL context losses tolerated before settling on the (much slower to scroll) DOM renderer. */
-const MAX_WEBGL_RESTORES = 3;
-/**
- * While the user is wheel/trackpad scrolling, output (a CLI agent's spinner and streamed text
- * arrive as many tiny frames) is held and written in one batch, so parsing doesn't steal the
- * frames the scroll needs. A gesture counts as active this long after its last wheel event...
- */
-const SCROLL_IDLE_MS = 120;
-/** ...but held output is never delayed longer than this, nor allowed to grow past this. */
-const SCROLL_HOLD_MAX_MS = 160;
-const SCROLL_HOLD_MAX_BYTES = 256 * 1024;
+const TERMINAL_QUERY_REPLY_RE =
+  /^(?:\x1b\[\?[\d;]*c|\x1b\[>[\d;]*c|\x1b\[\d+;\d+R|\x1b\[\??[\d;]*\$\d+y|\x1b\]1[012];[^\x07\x1b]*(?:\x07|\x1b\\))+$/;
+
+function isTerminalQueryReply(data: string): boolean {
+  return data.startsWith('\x1b') && TERMINAL_QUERY_REPLY_RE.test(data);
+}
 
 // ---------------------------------------------------------------------------
 // Engine selection (persisted). xterm.js + WebGL is the default; ghostty-web
@@ -171,17 +201,17 @@ export function readTerminalTail(term: Terminal, maxLines = 150): string {
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
 }
 
-async function waitForFont(fontSize: number): Promise<void> {
-  if (typeof document === 'undefined' || !document.fonts) return;
+async function waitForFont(fontSize: number, timeoutMs = 200): Promise<boolean> {
+  if (typeof document === 'undefined' || !document.fonts) return true;
   const loaded = Promise.all([
-    document.fonts.load(`${fontSize}px '${PRIMARY_FONT}'`),
-    document.fonts.ready,
-  ]).then(() => undefined);
-  const timeout = new Promise<void>((resolve) => window.setTimeout(resolve, 1500));
+    document.fonts.load(`400 ${fontSize}px '${PRIMARY_FONT}'`),
+    document.fonts.load(`700 ${fontSize}px '${PRIMARY_FONT}'`),
+  ]).then(() => true);
+  const timeout = new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), timeoutMs));
   try {
-    await Promise.race([loaded, timeout]);
+    return await Promise.race([loaded, timeout]);
   } catch {
-    // font loading is best-effort
+    return false;
   }
 }
 
@@ -204,6 +234,7 @@ function buildXterm(opts: PtyTerminalOptions, host: HTMLElement): Built {
     theme: opts.theme.terminal,
     scrollback: opts.scrollback,
     smoothScrollDuration: SMOOTH_SCROLL_MS,
+    overviewRuler: { width: 8 },
     allowProposedApi: true,
     ...(IS_WINDOWS ? { windowsPty: { backend: 'conpty' as const, buildNumber: 22621 } } : {}),
   });
@@ -239,9 +270,10 @@ async function buildGhostty(opts: PtyTerminalOptions, host: HTMLElement): Promis
 /**
  * Shared terminal <-> /ws/pty wiring for the bottom terminal and the CLI agent pane.
  *
- * Client: WebGL rendering + Unicode 11 (xterm engine), debounced/deduped PTY resizes that never
- * fire while hidden, bracketed paste, binary output frames, ACK flow control, automatic
- * reconnect with screen replay (terminal replies muted while replaying).
+ * Client: pooled eager WebGL2 rendering + Unicode 11 (xterm engine), preloaded font metrics before
+ * ConPTY spawn, rAF-coalesced binary writes, ACK flow control, throttled splitter reflow with
+ * debounced PTY resize, and reconnect with screen replay (dropping VT query replies while queueing
+ * user keystrokes).
  */
 export function usePtyTerminal(
   hostRef: RefObject<HTMLDivElement | null>,
@@ -249,7 +281,7 @@ export function usePtyTerminal(
 ) {
   const [engine] = useTerminalEngine();
   const termRef = useRef<Terminal | null>(null);
-  const controlRef = useRef<{ refit: () => void; sync: () => void } | null>(null);
+  const controlRef = useRef<{ refit: (immediate?: boolean) => void; sync: () => void } | null>(null);
   const optsRef = useRef(options);
   optsRef.current = options;
   const prevKeyRef = useRef<string | null>(null);
@@ -268,6 +300,12 @@ export function usePtyTerminal(
     prevKeyRef.current = sessionKey;
 
     const start = async () => {
+      // Preload JetBrains Mono Variable (regular + bold) before opening xterm so CharSizeService
+      // measures exact metrics on byte 0 and ConPTY starts at the real cols x rows without a
+      // mid-startup resize redraw. Local embedded .woff2 typically resolves in <15 ms.
+      const fontReadyBeforeOpen = await waitForFont(fontSize, 200);
+      if (disposed) return;
+
       let built: Built;
       try {
         built = engine === 'ghostty' ? await buildGhostty(opts, host) : buildXterm(opts, host);
@@ -286,50 +324,74 @@ export function usePtyTerminal(
       // background), so for it "written" means "handed to write()".
       const syncWrites = built.engine === 'ghostty';
 
-      // WebGL only while this tab is the visible one: every context pins GPU-process memory and
-      // keeps the compositor repainting. Disposed when hidden, re-attached on demand.
       const wantLive = () => !document.hidden && optsRef.current.active && optsRef.current.visible !== false;
-      const wantWebgl = () => optsRef.current.active && optsRef.current.visible !== false;
-      let webglAddon: { dispose: () => void } | null = null;
-      let webglLoading = false;
+      const wantDockVisible = () => optsRef.current.visible !== false;
+      const poolId = nextWebglPoolId++;
+      let webglAddon: WebglAddon | null = null;
       let webglBroken = built.engine !== 'xterm';
       let webglLosses = 0;
       let webglRestoreTimer = 0;
-      const tryWebgl = () => {
-        if (webglBroken || webglLoading || webglAddon || disposed || !wantWebgl()) return;
-        webglLoading = true;
-        // Loaded on demand so the WebGL renderer is not part of the base terminal chunk.
-        import('@xterm/addon-webgl')
-          .then(({ WebglAddon }) => {
-            webglLoading = false;
-            if (disposed || !wantWebgl()) return;
-            const addon = new WebglAddon();
-            // Context loss is usually transient (GPU process reset, sleep/wake, too many live
-            // contexts). Falling back to the DOM renderer for good made scrolling janky for the
-            // rest of the session, so re-attach a fresh context a few times first.
-            addon.onContextLoss(() => {
-              addon.dispose();
-              if (webglAddon === addon) webglAddon = null;
-              webglLosses += 1;
-              if (webglLosses > MAX_WEBGL_RESTORES) {
-                webglBroken = true;
-                return;
-              }
-              window.clearTimeout(webglRestoreTimer);
-              webglRestoreTimer = window.setTimeout(() => {
-                webglRestoreTimer = 0;
-                if (!disposed) sync();
-              }, 500 * webglLosses);
-            });
-            term.loadAddon(addon);
-            webglAddon = addon;
-          })
-          .catch(() => {
-            webglLoading = false;
-            webglBroken = true; // WebGL unavailable: keep the DOM renderer
-          });
+      let webglStableTimer = 0;
+      let webglHideTimer = 0;
+
+      const releaseWebgl = () => {
+        window.clearTimeout(webglStableTimer);
+        webglStableTimer = 0;
+        removeFromWebglPool(poolId);
+        if (!webglAddon) return;
+        const addon = webglAddon;
+        webglAddon = null;
+        try {
+          addon.dispose();
+        } catch {
+          // already disposed by context loss
+        }
       };
-      /** Apply visibility-dependent settings: cursor blink timer + WebGL context. */
+
+      const attachWebgl = () => {
+        if (webglBroken || disposed || !wantDockVisible()) return;
+        if (webglAddon) {
+          if (optsRef.current.active) touchWebglPool({ id: poolId, evict: releaseWebgl });
+          return;
+        }
+        if (host.clientWidth < 40 || host.clientHeight < 30) return;
+        try {
+          const addon = new WebglAddon();
+          addon.onContextLoss(() => {
+            if (webglAddon === addon) releaseWebgl();
+            else {
+              try {
+                addon.dispose();
+              } catch {
+                // ignore
+              }
+            }
+            webglLosses += 1;
+            if (webglLosses > MAX_WEBGL_RESTORES) {
+              webglBroken = true;
+              return;
+            }
+            window.clearTimeout(webglRestoreTimer);
+            webglRestoreTimer = window.setTimeout(() => {
+              webglRestoreTimer = 0;
+              if (!disposed) sync();
+            }, 400 * webglLosses);
+          });
+          term.loadAddon(addon);
+          webglAddon = addon;
+          touchWebglPool({ id: poolId, evict: releaseWebgl });
+          // If the context stays healthy for 10 s, forgive earlier transient losses (sleep/wake).
+          window.clearTimeout(webglStableTimer);
+          webglStableTimer = window.setTimeout(() => {
+            webglStableTimer = 0;
+            webglLosses = 0;
+          }, 10_000);
+        } catch {
+          webglBroken = true; // WebGL2 unavailable: keep the DOM renderer
+        }
+      };
+
+      /** Apply visibility-dependent settings: cursor blink timer + pooled WebGL2 lifecycle. */
       const sync = () => {
         try {
           const blink = wantLive();
@@ -337,15 +399,17 @@ export function usePtyTerminal(
         } catch {
           // some engines cannot change options live
         }
-        if (wantWebgl()) {
-          if (host.clientWidth >= 40) tryWebgl();
-        } else if (webglAddon) {
-          try {
-            webglAddon.dispose();
-          } catch {
-            // already disposed by context loss
-          }
-          webglAddon = null;
+        if (wantDockVisible()) {
+          window.clearTimeout(webglHideTimer);
+          webglHideTimer = 0;
+          if (optsRef.current.active) attachWebgl();
+        } else if (webglAddon && !webglHideTimer) {
+          // Release GPU memory when the whole terminal dock stays collapsed, but keep WebGL
+          // warm across quick toggle/tab switches so there is zero DomRenderer fallback thrash.
+          webglHideTimer = window.setTimeout(() => {
+            webglHideTimer = 0;
+            if (!disposed && !wantDockVisible()) releaseWebgl();
+          }, WEBGL_HIDE_GRACE_MS);
         }
       };
       const onVisibility = () => sync();
@@ -361,26 +425,9 @@ export function usePtyTerminal(
         sock.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
       };
 
-      // xterm measures its cell once, at open(). If that ran before the webfont finished loading
-      // (or while the tab was display:none), the grid keeps the fallback font's metrics: glyphs
-      // are clipped at their left/right edges and the column count no longer matches the panel
-      // width. Changing fontFamily is the public way to force a re-measure.
-      let needsMeasure = built.engine === 'xterm';
-      const remeasure = () => {
-        needsMeasure = false;
-        try {
-          const family = term.options.fontFamily || FONT_FAMILY;
-          term.options.fontFamily = `${family} `;
-          term.options.fontFamily = family;
-        } catch {
-          // best-effort
-        }
-      };
-
       /** Fit to the host. Returns false (and changes nothing) while hidden or collapsed. */
       const fitNow = (): boolean => {
         if (disposed || host.clientWidth < 40 || host.clientHeight < 30) return false;
-        if (needsMeasure) remeasure();
         try {
           const dims = fit.proposeDimensions();
           if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return false;
@@ -393,21 +440,44 @@ export function usePtyTerminal(
       };
 
       let resizeTimer = 0;
+      let localResizeTimer = 0;
       let fitFrame = 0;
+      let lastLocalFitAt = 0;
       const schedulePtyResize = () => {
         window.clearTimeout(resizeTimer);
         resizeTimer = window.setTimeout(sendResize, PTY_RESIZE_DEBOUNCE_MS);
       };
-      // At most one fit per frame: reflow locally right away, tell the PTY once things settle.
-      const refit = () => {
-        if (fitFrame) return;
-        fitFrame = requestAnimationFrame(() => {
+      const runFit = () => {
+        lastLocalFitAt = performance.now();
+        if (fitNow()) {
+          sync();
+          schedulePtyResize();
+        }
+      };
+      // Coalesce rapid ResizeObserver events (e.g. splitter drags) to avoid reflowing 3000-line
+      // scrollback 60 times/sec while still keeping the grid snappy and settling immediately.
+      const refit = (immediate = false) => {
+        if (immediate) {
+          cancelAnimationFrame(fitFrame);
           fitFrame = 0;
-          if (fitNow()) {
-            sync();
-            schedulePtyResize();
-          }
-        });
+          window.clearTimeout(localResizeTimer);
+          localResizeTimer = 0;
+          runFit();
+          return;
+        }
+        const elapsed = performance.now() - lastLocalFitAt;
+        if (elapsed >= LOCAL_RESIZE_THROTTLE_MS) {
+          if (fitFrame) return;
+          fitFrame = requestAnimationFrame(() => {
+            fitFrame = 0;
+            runFit();
+          });
+        } else if (!localResizeTimer) {
+          localResizeTimer = window.setTimeout(() => {
+            localResizeTimer = 0;
+            if (!disposed) runFit();
+          }, LOCAL_RESIZE_THROTTLE_MS - elapsed);
+        }
       };
       controlRef.current = { refit, sync };
 
@@ -505,40 +575,29 @@ export function usePtyTerminal(
       host.addEventListener('dragover', onDragOver);
       host.addEventListener('drop', onDrop);
 
-      // Replayed history can contain terminal queries; the emulator would answer them into the
-      // live shell, so its output is muted until the server says the replay has been written.
+      // Replayed history can contain VT queries; drop automated terminal replies while replaying,
+      // but queue real user keystrokes so typing right on tab open/reconnect is never lost.
       let replaying = true;
+      let queuedInput: string[] = [];
+      let flushPending: () => void = () => {};
+      let cancelPending: () => void = () => {};
+      const flushQueuedInput = () => {
+        if (queuedInput.length === 0) return;
+        const batch = queuedInput.join('');
+        queuedInput = [];
+        sendInput(batch);
+      };
       const dataSub = term.onData((data) => {
-        if (!disposed && !replaying && sock && sock.readyState === WebSocket.OPEN) {
-          flushHeld(); // typing ends the scroll hold: echo must not lag
+        if (disposed) return;
+        if (replaying) {
+          if (!isTerminalQueryReply(data)) queuedInput.push(data);
+          return;
+        }
+        if (sock && sock.readyState === WebSocket.OPEN) {
+          flushPending(); // typing flushes pending output immediately so echo never lags
           sock.send(JSON.stringify({ type: 'input', data }));
         }
       });
-
-      // Scroll-aware output batching (see SCROLL_IDLE_MS). Only for scrolling xterm's own
-      // scrollback: when the app gets the wheel (mouse reporting, or alt-screen arrow keys) its
-      // redraw is the scroll, so holding it back would make scrolling laggier, not smoother.
-      let lastWheel = -Infinity;
-      const onWheel = () => {
-        lastWheel = performance.now();
-      };
-      host.addEventListener('wheel', onWheel, { capture: true, passive: true });
-      const scrollingScrollback = () => {
-        if (built.engine !== 'xterm' || replaying) return false;
-        if (performance.now() - lastWheel >= SCROLL_IDLE_MS) return false;
-        return term.modes.mouseTrackingMode === 'none' && term.buffer.active.type === 'normal';
-      };
-      let held: Uint8Array[] = [];
-      let heldBytes = 0;
-      let holdSince = 0;
-      let holdTimer = 0;
-      let flushHeld: () => void = () => {};
-      const dropHeld = () => {
-        window.clearTimeout(holdTimer);
-        holdTimer = 0;
-        held = [];
-        heldBytes = 0;
-      };
 
       let attempt = 0;
       let reconnectTimer = 0;
@@ -555,7 +614,7 @@ export function usePtyTerminal(
       const hideForReplay = () => {
         host.style.visibility = 'hidden';
         window.clearTimeout(revealTimer);
-        revealTimer = window.setTimeout(reveal, 1500);
+        revealTimer = window.setTimeout(reveal, 1200);
       };
       const connect = () => {
         const cols = Math.max(20, term.cols);
@@ -566,17 +625,18 @@ export function usePtyTerminal(
           sid: sessionKey,
         });
         if (cmd) params.set('cmd', cmd);
-        if (cmd && options.once) params.set('once', 'true');
-        if (options.cwd) params.set('cwd', options.cwd);
-        if (options.env && Object.keys(options.env).length > 0)
-          params.set('env', JSON.stringify(options.env));
+        if (cmd && optsRef.current.once) params.set('once', 'true');
+        if (optsRef.current.cwd) params.set('cwd', optsRef.current.cwd);
+        if (optsRef.current.env && Object.keys(optsRef.current.env).length > 0)
+          params.set('env', JSON.stringify(optsRef.current.env));
         const s = new WebSocket(wsUrl(`/ws/pty?${params.toString()}`));
         s.binaryType = 'arraybuffer';
         sock = s;
         lastSent = ''; // always tell the (possibly pre-existing) shell our real size once
         replaying = true;
+        queuedInput = [];
         hideForReplay();
-        dropHeld(); // belongs to the previous socket; the server replays the screen anyway
+        cancelPending();
         let written = 0;
         let acked = 0;
         const sendAck = () => {
@@ -585,42 +645,85 @@ export function usePtyTerminal(
             s.send(JSON.stringify({ type: 'ack', bytes: written }));
           }
         };
+        const scheduleAck = () => {
+          if (!ackTimer) {
+            ackTimer = window.setTimeout(() => {
+              ackTimer = 0;
+              sendAck();
+            }, 32);
+          }
+        };
         const writeBytes = (bytes: Uint8Array) => {
           if (syncWrites) {
             term.write(bytes);
             written += bytes.length;
             if (written - acked >= ACK_STEP) sendAck();
+            else scheduleAck();
           } else {
             term.write(bytes, () => {
               written += bytes.length;
               if (written - acked >= ACK_STEP) sendAck();
+              else scheduleAck();
             });
           }
         };
-        flushHeld = () => {
-          window.clearTimeout(holdTimer);
-          holdTimer = 0;
-          if (held.length === 0 || disposed || sock !== s) return dropHeld();
-          let merged = held[0];
-          if (held.length > 1) {
-            merged = new Uint8Array(heldBytes);
+
+        // Frame-coalesced write queue: merges rapid binary WebSocket frames arriving within the
+        // same render frame into a single `term.write()` call, keeping DEC 2026 sync frames intact
+        // and cutting WriteBuffer / RenderDebouncer / GC overhead dramatically.
+        let pendingChunks: Uint8Array[] = [];
+        let pendingBytes = 0;
+        let flushHandle = 0;
+        let flushIsTimer = false;
+        cancelPending = () => {
+          if (flushHandle) {
+            if (flushIsTimer) window.clearTimeout(flushHandle);
+            else cancelAnimationFrame(flushHandle);
+            flushHandle = 0;
+          }
+          pendingChunks = [];
+          pendingBytes = 0;
+        };
+        flushPending = () => {
+          if (flushHandle) {
+            if (flushIsTimer) window.clearTimeout(flushHandle);
+            else cancelAnimationFrame(flushHandle);
+            flushHandle = 0;
+          }
+          if (pendingChunks.length === 0 || disposed || sock !== s) {
+            pendingChunks = [];
+            pendingBytes = 0;
+            return;
+          }
+          let merged = pendingChunks[0];
+          if (pendingChunks.length > 1) {
+            merged = new Uint8Array(pendingBytes);
             let off = 0;
-            for (const chunk of held) {
+            for (const chunk of pendingChunks) {
               merged.set(chunk, off);
               off += chunk.length;
             }
           }
-          held = [];
-          heldBytes = 0;
+          pendingChunks = [];
+          pendingBytes = 0;
           writeBytes(merged);
         };
-        const onHoldTimer = () => {
-          holdTimer = 0;
-          const now = performance.now();
-          if (now - lastWheel < SCROLL_IDLE_MS && now - holdSince < SCROLL_HOLD_MAX_MS) {
-            holdTimer = window.setTimeout(onHoldTimer, 16);
-          } else {
-            flushHeld();
+        const enqueueBytes = (bytes: Uint8Array) => {
+          pendingChunks.push(bytes);
+          pendingBytes += bytes.length;
+          if (pendingBytes >= WRITE_BATCH_MAX_BYTES) {
+            flushPending();
+            return;
+          }
+          if (!flushHandle) {
+            if (wantLive()) {
+              flushIsTimer = false;
+              flushHandle = requestAnimationFrame(flushPending);
+            } else {
+              // rAF pauses when hidden/backgrounded; use a timer so background tabs still drain & ACK.
+              flushIsTimer = true;
+              flushHandle = window.setTimeout(flushPending, 16);
+            }
           }
         };
 
@@ -634,15 +737,17 @@ export function usePtyTerminal(
         s.onmessage = (ev) => {
           if (disposed) return;
           if (typeof ev.data === 'string') {
-            flushHeld(); // keep text frames ordered after any held output
+            flushPending(); // keep text frames ordered after any coalesced binary output
             if (ev.data.startsWith('{"type":"ready"')) {
               if (syncWrites) {
                 replaying = false;
+                flushQueuedInput();
                 requestAnimationFrame(reveal);
               } else {
                 // writes are ordered: this callback runs after all replayed bytes were parsed
                 term.write('', () => {
                   replaying = false;
+                  flushQueuedInput();
                   requestAnimationFrame(reveal);
                 });
               }
@@ -651,29 +756,11 @@ export function usePtyTerminal(
             }
             return;
           }
-          const bytes = new Uint8Array(ev.data as ArrayBuffer);
-          if (held.length > 0 || scrollingScrollback()) {
-            if (held.length === 0) {
-              holdSince = performance.now();
-              holdTimer = window.setTimeout(onHoldTimer, 16);
-            }
-            held.push(bytes);
-            heldBytes += bytes.length;
-            if (heldBytes >= SCROLL_HOLD_MAX_BYTES) flushHeld();
-          } else {
-            writeBytes(bytes);
-          }
-          // small bursts never reach ACK_STEP; flush them shortly so the server window reopens
-          if (!ackTimer) {
-            ackTimer = window.setTimeout(() => {
-              ackTimer = 0;
-              sendAck();
-            }, 50);
-          }
+          enqueueBytes(new Uint8Array(ev.data as ArrayBuffer));
         };
         s.onclose = (ev) => {
           if (disposed || sock !== s) return;
-          flushHeld();
+          flushPending();
           reveal();
           if (ev.code === 1000) {
             const m = /^exited:(\d+)$/.exec(ev.reason || '');
@@ -695,14 +782,16 @@ export function usePtyTerminal(
         };
       };
 
-      const ro = new ResizeObserver(refit);
+      const ro = new ResizeObserver(() => refit(false));
       ro.observe(host);
 
       teardown = () => {
         window.clearTimeout(resizeTimer);
+        window.clearTimeout(localResizeTimer);
         window.clearTimeout(webglRestoreTimer);
-        dropHeld();
-        host.removeEventListener('wheel', onWheel, true);
+        window.clearTimeout(webglStableTimer);
+        window.clearTimeout(webglHideTimer);
+        cancelPending();
         cancelAnimationFrame(fitFrame);
         window.clearTimeout(revealTimer);
         host.style.visibility = '';
@@ -714,22 +803,29 @@ export function usePtyTerminal(
         host.removeEventListener('paste', onPaste, true);
         host.removeEventListener('dragover', onDragOver);
         host.removeEventListener('drop', onDrop);
+        releaseWebgl();
         if (sock) sock.close();
         controlRef.current = null;
         termRef.current = null;
         term.dispose();
       };
 
-      // Connect immediately so the shell attaches without waiting on webfont decode; re-fit
-      // once the real font metrics finish loading.
       fitNow();
       sync();
       connect();
-      void waitForFont(fontSize).then(() => {
-        if (disposed) return;
-        needsMeasure = built.engine === 'xterm';
-        refit();
-      });
+      // Only if the initial 200 ms font preload timed out (cold cache), clear the WebGL atlas
+      // and refit once the variable font finishes decoding.
+      if (!fontReadyBeforeOpen && built.engine === 'xterm') {
+        void document.fonts?.ready.then(() => {
+          if (disposed) return;
+          try {
+            term.clearTextureAtlas();
+          } catch {
+            // best-effort
+          }
+          refit(true);
+        });
+      }
     };
 
     void start();
@@ -751,18 +847,17 @@ export function usePtyTerminal(
     }
   }, [options.theme]);
 
-  useEffect(() => {
-    if (!options.active) return;
-    controlRef.current?.refit();
-    const t = window.setTimeout(() => termRef.current?.focus(), 30);
-    return () => window.clearTimeout(t);
-  }, [options.active]);
-
   const live = options.active && options.visible !== false;
+  const prevLiveRef = useRef(false);
   useEffect(() => {
     controlRef.current?.sync();
-    if (live) controlRef.current?.refit();
-  }, [live]);
+    const becameLive = live && !prevLiveRef.current;
+    prevLiveRef.current = live;
+    if (!becameLive) return;
+    controlRef.current?.refit(true);
+    const t = window.setTimeout(() => termRef.current?.focus(), 20);
+    return () => window.clearTimeout(t);
+  }, [live, options.visible]);
 
   return { termRef };
 }

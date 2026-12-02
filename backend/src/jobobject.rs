@@ -14,6 +14,9 @@
 #[cfg(windows)]
 pub fn init() {
     use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -24,6 +27,10 @@ pub fn init() {
     // SAFETY: plain Win32 calls with a zero-initialised POD struct of the size we report. The
     // job handle is intentionally never closed: it must live exactly as long as the process.
     unsafe {
+        // Suppress blocking Windows OS error popups ("Unknown Hard Error", missing DLL / crash
+        // dialogs). Child processes (pwsh.exe, conhost.exe, agent CLIs) inherit this error mode.
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
             return;

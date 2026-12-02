@@ -2,14 +2,14 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 use std::path::{Path, PathBuf};
 
 use super::code_intel;
 
 /// Sent in the MCP `initialize` reply and shown in every session, so it stays a short pointer;
 /// argument shapes and edge cases live in each tool's schema, which hosts load only on use.
-const MCP_INSTRUCTIONS: &str = "vx: repo map/search/view/xref/git/explore, anchored edits, undo, and build checks. Schemas may be deferred: load map, search, view, xref, git, explore, edit, apply, check together before first use. Lines `N|code` are implicitly hash-bound to `@rN` in the session journal, so plain line numbers auto-relocate across edits without re-reading; `N#hh` and `N@rV` also work.";
+const MCP_INSTRUCTIONS: &str = "vx: repo map/search/view/xref/git/explore, anchored edits, undo, and build checks. Schemas may be deferred: load map, search, view, xref, git, explore, edit, apply, check together before first use. Lines `N|code` are implicitly hash-bound to `@rN` in the session journal, so plain line numbers auto-relocate across edits without re-reading; `N#hh` and `N@rV` also work. Wrong or missing workspace (results from an IDE install folder, `path is outside the workspace`)? Pass `workspace: \"<absolute repo dir>\"` on any call (not allowed when the server is pinned), or run the `vx` CLI from a shell inside the repo; don't fall back to raw grep/cat.";
 
 pub fn mcp_tools(read_only: bool) -> Value {
     let mut tools = vec![
@@ -443,47 +443,128 @@ fn repo_root_of(p: &Path) -> Option<PathBuf> {
     Some(dir.ancestors().find(|d| d.join(".git").exists()).unwrap_or(dir).to_path_buf())
 }
 
-/// The first absolute `path`/`dir`/`cwd`/`specs[0]` of a tool call, if any.
+/// Markers that make a folder look like a project root rather than an IDE install folder.
+fn looks_like_project(dir: &Path) -> bool {
+    [
+        ".git", ".hg", "Cargo.toml", "package.json", "pyproject.toml", "setup.py", "requirements.txt", "go.mod", "pom.xml",
+        "build.gradle", "build.gradle.kts", "CMakeLists.txt", "Makefile", "deno.json", "composer.json", "Gemfile", "tsconfig.json",
+    ]
+    .iter()
+    .any(|m| dir.join(m).exists())
+}
+
+fn clean_path(s: &str) -> PathBuf {
+    PathBuf::from(s.trim().trim_matches('"'))
+}
+
+/// The first absolute `path`/`dir`/`cwd`/`specs[0]` of a tool call, looking inside batched
+/// `steps` (explore), `queries` (search) and `edits` too.
 fn absolute_target(args: &Value) -> Option<PathBuf> {
     let spec0 = args["specs"].as_array().and_then(|a| a.first()).and_then(|s| s.as_str()).map(|s| code_intel::split_view_spec(s).0.to_string());
     ["path", "dir", "cwd"]
         .iter()
-        .find_map(|k| args[*k].as_str().map(str::to_string))
-        .or(spec0)
-        .map(|s| PathBuf::from(s.trim().trim_matches('"')))
-        .filter(|p| p.is_absolute())
+        .filter_map(|k| args[*k].as_str().map(str::to_string))
+        .chain(spec0)
+        .map(|s| clean_path(&s))
+        .find(|p| p.is_absolute())
+        .or_else(|| ["steps", "queries", "edits"].iter().filter_map(|k| args[*k].as_array()).flatten().find_map(absolute_target))
 }
 
-/// Follow the client's root on `initialize`, and (while the launch folder isn't a git repo) the
-/// repo of the first absolute path a tool call names, so an IDE-spawned server isn't stuck in its
-/// install folder.
-fn adopt_workspace(ws: &RwLock<PathBuf>, req: &Value) {
-    let target = match req["method"].as_str() {
-        Some("initialize") => init_workspace(&req["params"]),
-        Some("tools/call") => {
-            let cur = ws.read().map(|w| w.clone()).unwrap_or_default();
-            if cur.join(".git").exists() {
-                return;
+/// Where the server believes the project is. `confirmed`: the folder came from somewhere
+/// trustworthy (`--workspace`/`VIREO_WORKSPACE`, the client's root, an explicit `workspace`
+/// argument, a path the agent named, or a launch folder that looks like a project). `locked`:
+/// pinned by `--workspace`/`VIREO_WORKSPACE`; nothing moves it.
+struct Root {
+    path: PathBuf,
+    confirmed: bool,
+    locked: bool,
+}
+
+/// Follow the client's root on `initialize`, an explicit `workspace` argument, and, while the
+/// launch folder is unconfirmed (an IDE's install folder), the repo of the first absolute path a
+/// tool call names. An unconfirmed folder with no path to go on is an error, never a silent
+/// search of the wrong tree.
+fn adopt_workspace(root: &RwLock<Root>, req: &Value) -> Result<(), String> {
+    let Ok(mut r) = root.write() else { return Ok(()) };
+    match req["method"].as_str() {
+        Some("initialize") => {
+            if !r.locked {
+                if let Some(t) = init_workspace(&req["params"]) {
+                    r.path = t;
+                    r.confirmed = true;
+                }
             }
-            absolute_target(&req["params"]["arguments"])
-                .filter(|p| !code_intel::resolve(&cur, &p.to_string_lossy()).is_ok())
-                .and_then(|p| repo_root_of(&p))
         }
-        _ => None,
-    };
-    if let (Some(t), Ok(mut w)) = (target, ws.write()) {
-        *w = t;
+        Some("tools/call") => {
+            let args = &req["params"]["arguments"];
+            if let Some(w) = args["workspace"].as_str().map(clean_path).filter(|p| p.is_absolute() && p.is_dir()) {
+                if !r.locked {
+                    r.path = w;
+                    r.confirmed = true;
+                    return Ok(());
+                }
+                if code_intel::resolve(&r.path, &w.to_string_lossy()).is_err() {
+                    return Err(format!("this vx server is pinned to `{}` and cannot switch to `{}`", r.path.display(), w.display()));
+                }
+            }
+            if r.locked {
+                return Ok(());
+            }
+            match absolute_target(args) {
+                Some(p) => {
+                    if !r.confirmed && code_intel::resolve(&r.path, &p.to_string_lossy()).is_err() {
+                        if let Some(t) = repo_root_of(&p) {
+                            r.path = t;
+                            r.confirmed = true;
+                        }
+                    }
+                }
+                None if !r.confirmed => {
+                    return Err(format!(
+                        "no workspace: this vx server started in `{}`, which is not a project folder, and the client sent no root. \
+                         Retry with `workspace: \"<absolute repo dir>\"` (or any absolute `path`/`dir` inside the repo), \
+                         or run the `vx` CLI from a shell inside the repo.",
+                        r.path.display()
+                    ));
+                }
+                None => {}
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+const ROOTS_REQ_ID: &str = "vx-roots-1";
+
+/// Adopt the first root of a client's `roots/list` reply.
+fn adopt_roots(root: &RwLock<Root>, result: &Value) {
+    let t = result["roots"]
+        .as_array()
+        .and_then(|a| a.iter().find_map(|r| r["uri"].as_str().and_then(uri_to_path)))
+        .filter(|p| p.is_absolute() && p.is_dir());
+    if let (Some(t), Ok(mut r)) = (t, root.write()) {
+        if !r.locked {
+            r.path = t;
+            r.confirmed = true;
+        }
     }
 }
 
+fn tool_error(id: &Value, text: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": format!("Error: {text}") }], "isError": true } })
+}
+
 /// `locked`: the workspace came from `--workspace`/`VIREO_WORKSPACE`, so the client's roots and
-/// absolute paths never move it. Otherwise it follows the client's `initialize` root, and a
-/// launch directory that isn't a git repo (an IDE's install folder) rebinds to the repo that
-/// the first absolute path in a tool call lives in.
+/// absolute paths never move it. Otherwise it follows the client's root (`initialize` params, or
+/// `roots/list` when the client offers it), an explicit `workspace` argument, and, for a launch
+/// folder that isn't a project (an IDE's install folder), the repo of the first absolute path in a
+/// tool call.
 pub fn run_mcp(ws: &Path, read_only: bool, locked: bool) {
     code_intel::set_mcp_mode(true);
     let stdin = std::io::stdin();
-    let ws: Arc<RwLock<PathBuf>> = Arc::new(RwLock::new(ws.to_path_buf()));
+    let root = RwLock::new(Root { path: ws.to_path_buf(), confirmed: locked || looks_like_project(ws), locked });
+    let mut wants_roots = false;
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     for line in BufReader::new(stdin.lock()).lines() {
         let Ok(line) = line else { break };
@@ -492,10 +573,33 @@ pub fn run_mcp(ws: &Path, read_only: bool, locked: bool) {
             continue;
         }
         let parsed = serde_json::from_str::<Value>(t);
-        if let (Ok(req), false) = (&parsed, locked) {
-            adopt_workspace(&ws, req);
+        if let Ok(req) = &parsed {
+            if req.get("method").is_none() {
+                // A response (to our `roots/list`, or stray): never answer a response.
+                if req["id"] == ROOTS_REQ_ID {
+                    adopt_roots(&root, &req["result"]);
+                }
+                continue;
+            }
+            match req["method"].as_str() {
+                Some("initialize") => wants_roots = !locked && req["params"]["capabilities"]["roots"].is_object(),
+                Some("notifications/initialized" | "notifications/roots/list_changed") if wants_roots => {
+                    if !send(&json!({ "jsonrpc": "2.0", "id": ROOTS_REQ_ID, "method": "roots/list" })) {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if let Err(msg) = adopt_workspace(&root, req) {
+                if let Some(id) = req.get("id") {
+                    if !send(&tool_error(id, &msg)) {
+                        break;
+                    }
+                }
+                continue;
+            }
         }
-        let cur: PathBuf = ws.read().map(|w| w.clone()).unwrap_or_default();
+        let cur: PathBuf = root.read().map(|r| r.path.clone()).unwrap_or_default();
         match parsed {
             Ok(req) if runs_concurrently(&req) => {
                 workers.retain(|h| !h.is_finished());
@@ -534,6 +638,35 @@ pub fn run_mcp(ws: &Path, read_only: bool, locked: bool) {
 mod root_tests {
     use super::*;
 
+    fn norm(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/").to_lowercase()
+    }
+
+    fn root(p: &Path, confirmed: bool, locked: bool) -> RwLock<Root> {
+        RwLock::new(Root { path: p.to_path_buf(), confirmed, locked })
+    }
+
+    fn call(args: Value) -> Value {
+        json!({"method": "tools/call", "params": {"name": "view", "arguments": args}})
+    }
+
+    /// (base, repo with .git, launch folder like an IDE install dir)
+    fn fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("vx-mcp-root-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let launch = base.join("ide-install");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::create_dir_all(&launch).unwrap();
+        (base, repo, launch)
+    }
+
+    fn uri_of(p: &Path) -> String {
+        format!("file:///{}", p.to_string_lossy().replace('\\', "/").trim_start_matches('/'))
+    }
+
     #[test]
     fn file_uris_decode_to_paths() {
         assert_eq!(uri_to_path("file:///c%3A/Users/me/my%20repo"), Some(PathBuf::from("c:/Users/me/my repo")));
@@ -543,32 +676,80 @@ mod root_tests {
     }
 
     #[test]
-    fn unlocked_server_follows_the_client_root_and_absolute_paths() {
-        let base = std::env::temp_dir().join(format!("vx-mcp-root-{}", std::process::id()));
+    fn client_root_and_roots_list_move_an_unlocked_server_only() {
+        let (base, repo, launch) = fixture("roots");
+        let r = root(&launch, false, false);
+        adopt_workspace(&r, &json!({"method": "initialize", "params": {"rootUri": uri_of(&repo)}})).unwrap();
+        assert_eq!(norm(&r.read().unwrap().path), norm(&repo));
+        assert!(r.read().unwrap().confirmed);
+
+        let r = root(&launch, false, false);
+        adopt_roots(&r, &json!({"roots": [{"uri": uri_of(&repo), "name": "repo"}]}));
+        assert_eq!(norm(&r.read().unwrap().path), norm(&repo));
+
+        let r = root(&launch, true, true);
+        adopt_workspace(&r, &json!({"method": "initialize", "params": {"rootUri": uri_of(&repo)}})).unwrap();
+        adopt_roots(&r, &json!({"roots": [{"uri": uri_of(&repo)}]}));
+        assert_eq!(r.read().unwrap().path, launch);
         let _ = std::fs::remove_dir_all(&base);
-        let repo = base.join("repo");
-        let launch = base.join("ide-install");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(repo.join("src")).unwrap();
-        std::fs::write(repo.join("src/a.rs"), "fn a() {}\n").unwrap();
-        std::fs::create_dir_all(&launch).unwrap();
+    }
 
-        // `initialize` with a root URI moves the workspace.
-        let ws = RwLock::new(launch.clone());
-        let uri = format!("file:///{}", repo.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
-        adopt_workspace(&ws, &json!({"method": "initialize", "params": {"rootUri": uri}}));
-        assert_eq!(ws.read().unwrap().to_string_lossy().replace('\\', "/").to_lowercase(), repo.to_string_lossy().replace('\\', "/").to_lowercase());
+    #[test]
+    fn first_absolute_path_binds_an_unconfirmed_launch_folder() {
+        let (base, repo, launch) = fixture("abs");
+        let file = repo.join("src/a.rs").to_string_lossy().to_string();
+        let repo_s = repo.to_string_lossy().to_string();
+        for args in [
+            json!({"path": file}),
+            json!({"dir": repo_s}),
+            json!({"specs": [format!("{file}:1..2")]}),
+            // Batched tools: the path lives inside `steps` / `queries`.
+            json!({"steps": [{"op": "search", "query": "a"}, {"op": "map", "dir": repo_s}]}),
+            json!({"queries": [{"query": "a", "path": repo_s}]}),
+        ] {
+            let r = root(&launch, false, false);
+            adopt_workspace(&r, &call(args.clone())).unwrap_or_else(|e| panic!("{args}: {e}"));
+            assert_eq!(norm(&r.read().unwrap().path), norm(&repo), "{args}");
+            assert!(r.read().unwrap().confirmed);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
-        // Without a root, the first absolute path in a tool call selects the enclosing git repo.
-        let ws = RwLock::new(launch.clone());
-        let file = repo.join("src/a.rs");
-        adopt_workspace(&ws, &json!({"method": "tools/call", "params": {"name": "view", "arguments": {"path": file.to_string_lossy()}}}));
-        assert_eq!(*ws.read().unwrap(), repo);
+    #[test]
+    fn confirmed_and_locked_workspaces_never_move_on_a_path() {
+        let (base, repo, launch) = fixture("stay");
+        for (confirmed, locked) in [(true, false), (true, true)] {
+            let r = root(&repo, confirmed, locked);
+            adopt_workspace(&r, &call(json!({"dir": launch.to_string_lossy()}))).unwrap();
+            assert_eq!(r.read().unwrap().path, repo);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
-        // A workspace that is already a git repo never moves.
-        let ws = RwLock::new(repo.clone());
-        adopt_workspace(&ws, &json!({"method": "tools/call", "params": {"name": "map", "arguments": {"dir": launch.to_string_lossy()}}}));
-        assert_eq!(*ws.read().unwrap(), repo);
+    #[test]
+    fn unconfirmed_folder_without_a_path_is_an_error_not_a_silent_search() {
+        let (base, repo, launch) = fixture("guard");
+        let r = root(&launch, false, false);
+        let e = adopt_workspace(&r, &call(json!({"query": "x"}))).unwrap_err();
+        assert!(e.contains("no workspace") && e.contains("workspace:"), "{e}");
+        // A launch folder that is a project is trusted.
+        assert!(looks_like_project(&repo));
+        let r = root(&repo, looks_like_project(&repo), false);
+        adopt_workspace(&r, &call(json!({"query": "x"}))).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn explicit_workspace_argument_switches_unless_pinned() {
+        let (base, repo, launch) = fixture("explicit");
+        let r = root(&launch, true, false);
+        adopt_workspace(&r, &call(json!({"workspace": repo.to_string_lossy(), "query": "a"}))).unwrap();
+        assert_eq!(r.read().unwrap().path, repo);
+
+        let r = root(&launch, true, true);
+        let e = adopt_workspace(&r, &call(json!({"workspace": repo.to_string_lossy()}))).unwrap_err();
+        assert!(e.contains("pinned"), "{e}");
+        assert_eq!(r.read().unwrap().path, launch);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

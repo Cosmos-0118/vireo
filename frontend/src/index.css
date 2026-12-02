@@ -37,7 +37,7 @@
 @font-face {
   font-family: 'JetBrains Mono Variable';
   font-style: normal;
-  font-display: swap;
+  font-display: block;
   font-weight: 100 800;
   src: url('../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-ext-wght-normal.woff2') format('woff2-variations');
   unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
@@ -46,7 +46,7 @@
 @font-face {
   font-family: 'JetBrains Mono Variable';
   font-style: normal;
-  font-display: swap;
+  font-display: block;
   font-weight: 100 800;
   src: url('../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2-variations');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
@@ -251,21 +251,27 @@ svg.lucide {
 .cm-searchMatch.cm-searchMatch-selected { background: color-mix(in srgb, var(--accent) 45%, transparent) !important; }
 .cm-selectionMatch { background: color-mix(in srgb, var(--accent) 16%, transparent) !important; }
 
-/* xterm sizing */
+/* xterm 6.0 sizing & custom scrollbar alignment */
 .xterm {
   height: 100%;
-  /* Keep terminal repaints (every scrolled frame) from invalidating layout/paint elsewhere. */
-  contain: layout paint;
+  /* Isolate terminal layout/style recalculation without clipping link hover popups. */
+  contain: layout style;
 }
 
-/* xterm paints its viewport pure black; the grid rarely fills the host exactly, so that showed
-   as a black bar under the last row. Let the terminal theme background show through. */
+/* xterm 6.0 scrolls via .xterm-scrollable-element; keep the legacy .xterm-viewport transparent
+   and non-scrolling so it never draws a black gutter or phantom native scrollbar on Windows. */
 .xterm .xterm-viewport {
   background-color: transparent !important;
+  overflow: hidden !important;
+  pointer-events: none;
 }
 
-.xterm-viewport {
-  overflow-y: auto !important;
+.xterm .xterm-scrollable-element > .scrollbar.vertical {
+  width: 8px !important;
+}
+
+.xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+  border-radius: 999px;
 }
 
 /* Status bar items: hover tint derived from the bar's own text color so it

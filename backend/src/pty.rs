@@ -11,26 +11,36 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc, Mutex, Once, OnceLock};
+use std::sync::{mpsc as std_mpsc, Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
 /// Output kept per session so a reconnecting client can rebuild its screen. 1 MiB is well past
 /// what the frontend's 1500–3000 line scrollback holds, even for ANSI-heavy agent TUIs.
 const REPLAY_CAP: usize = 1024 * 1024;
-/// Extra bytes kept beyond `REPLAY_CAP` before the ring is trimmed (amortizes the trim copy).
+/// Extra bytes kept beyond `REPLAY_CAP` before the ring is trimmed.
 const REPLAY_SLACK: usize = 256 * 1024;
 /// Largest single WebSocket output frame.
 const MAX_FRAME: usize = 64 * 1024;
 /// Bytes a client may have in flight (sent but not yet written by xterm) before we pause.
-const ACK_WINDOW: u64 = 512 * 1024;
-/// The PTY reader pauses when the slowest attached client is this far behind.
-const FLOOD_LIMIT: u64 = 1536 * 1024;
+/// Tight enough that xterm.js never accumulates a multi-second ANSI parse backlog.
+const ACK_WINDOW: u64 = 128 * 1024;
+/// The PTY reader pauses when an active attached client is this far behind.
+const FLOOD_LIMIT: u64 = 1024 * 1024;
+/// A client that has not advanced/acked within this window (e.g. occluded WebView2) stops
+/// back-pressuring the child process so background builds and CLI agents never stall.
+const CLIENT_ACTIVE_WINDOW_MS: u64 = 2_000;
+/// Short burst-coalescing window on live output so rapid ConPTY micro-reads collapse into one
+/// WebSocket frame without adding latency to interactive typing.
+const COALESCE_WINDOW: Duration = Duration::from_millis(4);
+/// Streams idle longer than this flush their first chunk immediately (0 ms echo latency).
+const IDLE_FLUSH_THRESHOLD: Duration = Duration::from_millis(12);
 /// Most detached (no client attached) sessions kept alive at once.
 const MAX_DETACHED: usize = 4;
 /// Sessions with no attached client for this long are killed.
@@ -888,21 +898,81 @@ fn build_unix_shell(
 // ---------------------------------------------------------------------------
 
 /// How far into a new session's output ConPTY's startup cursor query is looked for.
-const STARTUP_DSR_WINDOW: usize = 512;
+const STARTUP_DSR_WINDOW: usize = 4096;
 
-/// ConPTY (current Windows console hosts) opens every session with a cursor-position query
-/// (`ESC[6n`) and renders nothing until it is answered. A shell spawned before any client is
-/// attached (the prewarmed first tab) would hand that query to whichever client attaches later,
-/// inside the history replay, where the client's reply is deliberately muted, and the shell
-/// would stay blank forever. The backend answers it instead: a new console's cursor is at the
-/// origin. Returns the chunk without the query when it holds one.
-fn take_startup_dsr(chunk: &[u8]) -> Option<Vec<u8>> {
-    const DSR: &[u8] = b"\x1b[6n";
-    let at = chunk.windows(DSR.len()).position(|w| w == DSR)?;
-    let mut rest = Vec::with_capacity(chunk.len() - DSR.len());
-    rest.extend_from_slice(&chunk[..at]);
-    rest.extend_from_slice(&chunk[at + DSR.len()..]);
-    Some(rest)
+/// ConPTY (Windows console hosts) opens every session with a cursor-position query (`ESC[6n`)
+/// and renders nothing until it is answered. Handles queries even when split across `read()`
+/// boundaries so a prewarmed or replaying session can never hang blank waiting for a reply.
+struct StartupDsrScanner {
+    remaining: usize,
+    pending: [u8; 3],
+    pending_len: usize,
+}
+
+impl StartupDsrScanner {
+    const DSR: &'static [u8] = b"\x1b[6n";
+
+    fn new(enabled: bool) -> Self {
+        Self {
+            remaining: if enabled { STARTUP_DSR_WINDOW } else { 0 },
+            pending: [0; 3],
+            pending_len: 0,
+        }
+    }
+
+    fn feed<'a>(&mut self, chunk: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
+        if self.remaining == 0 && self.pending_len == 0 {
+            return (Cow::Borrowed(chunk), false);
+        }
+        let mut combined_owned;
+        let buf: &[u8] = if self.pending_len == 0 {
+            chunk
+        } else {
+            combined_owned = Vec::with_capacity(self.pending_len + chunk.len());
+            combined_owned.extend_from_slice(&self.pending[..self.pending_len]);
+            combined_owned.extend_from_slice(chunk);
+            self.pending_len = 0;
+            &combined_owned
+        };
+
+        if let Some(at) = buf.windows(Self::DSR.len()).position(|w| w == Self::DSR) {
+            self.remaining = 0;
+            let mut rest = Vec::with_capacity(buf.len() - Self::DSR.len());
+            rest.extend_from_slice(&buf[..at]);
+            rest.extend_from_slice(&buf[at + Self::DSR.len()..]);
+            return (Cow::Owned(rest), true);
+        }
+
+        self.remaining = self.remaining.saturating_sub(chunk.len());
+        // If we are still within the startup window, hold back a trailing 1–3 byte prefix of
+        // `ESC[6n` so a split read still matches on the next chunk.
+        if self.remaining > 0 {
+            let max_prefix = buf.len().min(Self::DSR.len() - 1);
+            for plen in (1..=max_prefix).rev() {
+                if buf.ends_with(&Self::DSR[..plen]) {
+                    self.pending[..plen].copy_from_slice(&buf[buf.len() - plen..]);
+                    self.pending_len = plen;
+                    let emit_len = buf.len() - plen;
+                    return if combined_owned_active(buf, chunk) {
+                        (Cow::Owned(buf[..emit_len].to_vec()), false)
+                    } else {
+                        (Cow::Borrowed(&chunk[..emit_len]), false)
+                    };
+                }
+            }
+        }
+
+        if combined_owned_active(buf, chunk) {
+            (Cow::Owned(buf.to_vec()), false)
+        } else {
+            (Cow::Borrowed(chunk), false)
+        }
+    }
+}
+
+#[inline]
+fn combined_owned_active(buf: &[u8], chunk: &[u8]) -> bool {
+    buf.as_ptr() != chunk.as_ptr() || buf.len() != chunk.len()
 }
 
 /// Terminal-generated mouse and focus reports are sent to the child before the client learns
@@ -948,116 +1018,162 @@ impl ReportModes {
     }
 }
 
-/// Follows `CSI ? Pm h/l` in the output stream, across chunk boundaries.
+/// Follows `CSI ? Pm h/l` in the output stream, across chunk boundaries, with minimal copying.
 #[derive(Default)]
 struct ModeScanner {
     carry: Vec<u8>,
 }
 
 impl ModeScanner {
+    const MAX_CARRY: usize = 40;
+
     fn feed(&mut self, chunk: &[u8], modes: &ReportModes) {
-        let joined;
-        let buf: &[u8] = if self.carry.is_empty() {
-            chunk
-        } else {
-            joined = [self.carry.as_slice(), chunk].concat();
-            &joined
-        };
-        self.carry.clear();
-        let mut i = 0;
-        while i < buf.len() {
-            if buf[i] != 0x1b {
-                i += 1;
-                continue;
+        let mut scan_from = 0usize;
+        // Finish any incomplete `ESC[?...` carried from the previous read without copying `chunk`.
+        if !self.carry.is_empty() {
+            let take = chunk.len().min(Self::MAX_CARRY.saturating_sub(self.carry.len()));
+            let mut stitched = [0u8; Self::MAX_CARRY];
+            let carry_len = self.carry.len();
+            stitched[..carry_len].copy_from_slice(&self.carry);
+            stitched[carry_len..carry_len + take].copy_from_slice(&chunk[..take]);
+            let total = carry_len + take;
+            self.carry.clear();
+            match Self::parse_at(&stitched[..total], modes) {
+                ParseRes::Incomplete => {
+                    if total < Self::MAX_CARRY {
+                        self.carry.extend_from_slice(&stitched[..total]);
+                        return;
+                    }
+                    // Overlong / malformed: resume scanning inside `chunk`.
+                }
+                ParseRes::Advance(consumed) => {
+                    scan_from = consumed.saturating_sub(carry_len);
+                }
             }
-            let rest = &buf[i + 1..];
-            let incomplete = match rest {
-                [] => true,
-                [b'[', tail @ ..] => match tail {
-                    [] => true,
-                    [b'?', params @ ..] => {
-                        match params
-                            .iter()
-                            .position(|b| !(b.is_ascii_digit() || *b == b';'))
-                        {
-                            Some(end) => {
-                                if matches!(params[end], b'h' | b'l') {
-                                    let on = params[end] == b'h';
-                                    for p in params[..end].split(|b| *b == b';') {
-                                        if let Some(n) = std::str::from_utf8(p)
-                                            .ok()
-                                            .and_then(|t| t.parse::<u32>().ok())
-                                        {
-                                            modes.apply(n, on);
-                                        }
+        }
+
+        let mut i = scan_from;
+        while let Some(rel) = chunk[i..].iter().position(|&b| b == 0x1b) {
+            i += rel;
+            match Self::parse_at(&chunk[i..], modes) {
+                ParseRes::Incomplete => {
+                    self.carry.extend_from_slice(&chunk[i..]);
+                    return;
+                }
+                ParseRes::Advance(step) => {
+                    i += step;
+                }
+            }
+        }
+    }
+
+    fn parse_at(slice: &[u8], modes: &ReportModes) -> ParseRes {
+        // `slice[0]` is 0x1b.
+        let rest = &slice[1..];
+        match rest {
+            [] => ParseRes::Incomplete,
+            [b'[', tail @ ..] => match tail {
+                [] => ParseRes::Incomplete,
+                [b'?', params @ ..] => {
+                    match params
+                        .iter()
+                        .position(|b| !(b.is_ascii_digit() || *b == b';'))
+                    {
+                        Some(end) => {
+                            if matches!(params[end], b'h' | b'l') {
+                                let on = params[end] == b'h';
+                                for p in params[..end].split(|b| *b == b';') {
+                                    if let Some(n) = std::str::from_utf8(p)
+                                        .ok()
+                                        .and_then(|t| t.parse::<u32>().ok())
+                                    {
+                                        modes.apply(n, on);
                                     }
                                 }
-                                false
                             }
-                            None => params.len() < 32,
+                            ParseRes::Advance(3 + end + 1)
+                        }
+                        None => {
+                            if params.len() < 32 {
+                                ParseRes::Incomplete
+                            } else {
+                                ParseRes::Advance(3 + params.len())
+                            }
                         }
                     }
-                    _ => false,
-                },
-                _ => false,
-            };
-            if incomplete {
-                self.carry.extend_from_slice(&buf[i..]);
-                return;
-            }
-            i += 1;
+                }
+                _ => ParseRes::Advance(2),
+            },
+            _ => ParseRes::Advance(1),
         }
     }
 }
 
-/// Removes SGR mouse reports (`CSI < b;x;y M/m`) and focus reports (`CSI I`/`CSI O`) for the
-/// modes the app has switched off. Returns `None` when nothing needs removing.
-fn drop_stale_reports(data: &[u8], modes: &ReportModes) -> Option<Vec<u8>> {
-    let (no_mouse, no_focus) = (modes.mouse_blocked(), modes.focus_blocked());
-    if !(no_mouse || no_focus) || !data.contains(&0x1b) {
+enum ParseRes {
+    Incomplete,
+    Advance(usize),
+}
+
+/// Length of a stale report starting at `data[i]` (where `data[i] == 0x1b`), if any.
+#[inline]
+fn stale_report_len(data: &[u8], i: usize, no_mouse: bool, no_focus: bool) -> Option<usize> {
+    if data.get(i + 1) != Some(&b'[') {
         return None;
     }
-    let mut out = Vec::with_capacity(data.len());
-    let mut i = 0;
-    let mut dropped = false;
+    match data.get(i + 2) {
+        Some(b'I' | b'O') if no_focus => Some(3),
+        Some(b'<') if no_mouse => {
+            let body = &data[i + 3..];
+            let end = body
+                .iter()
+                .position(|b| !(b.is_ascii_digit() || *b == b';'))?;
+            matches!(body[end], b'M' | b'm').then_some(3 + end + 1)
+        }
+        _ => None,
+    }
+}
+
+/// Removes SGR mouse reports (`CSI < b;x;y M/m`) and focus reports (`CSI I`/`CSI O`) for the
+/// modes the app has switched off. Returns `None` with zero allocation when nothing needs removing.
+fn drop_stale_reports(data: &[u8], modes: &ReportModes) -> Option<Vec<u8>> {
+    let (no_mouse, no_focus) = (modes.mouse_blocked(), modes.focus_blocked());
+    if !(no_mouse || no_focus) {
+        return None;
+    }
+    let mut scan = 0;
+    let first_match = loop {
+        let rel = data[scan..].iter().position(|&b| b == 0x1b)?;
+        let idx = scan + rel;
+        if let Some(len) = stale_report_len(data, idx, no_mouse, no_focus) {
+            break (idx, len);
+        }
+        scan = idx + 1;
+    };
+
+    let mut out = Vec::with_capacity(data.len() - first_match.1);
+    out.extend_from_slice(&data[..first_match.0]);
+    let mut i = first_match.0 + first_match.1;
     while i < data.len() {
-        if data[i] == 0x1b && data.get(i + 1) == Some(&b'[') {
-            match data.get(i + 2) {
-                Some(b'I' | b'O') if no_focus => {
-                    i += 3;
-                    dropped = true;
-                    continue;
-                }
-                Some(b'<') if no_mouse => {
-                    let body = &data[i + 3..];
-                    if let Some(end) = body
-                        .iter()
-                        .position(|b| !(b.is_ascii_digit() || *b == b';'))
-                    {
-                        if matches!(body[end], b'M' | b'm') {
-                            i += 3 + end + 1;
-                            dropped = true;
-                            continue;
-                        }
-                    }
-                }
-                _ => {}
+        if data[i] == 0x1b {
+            if let Some(len) = stale_report_len(data, i, no_mouse, no_focus) {
+                i += len;
+                continue;
             }
         }
         out.push(data[i]);
         i += 1;
     }
-    dropped.then_some(out)
+    Some(out)
 }
 
 /// Set once app exit begins; no new shell is spawned after that.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// How long a shell gets to exit by itself after its PTY is closed, before it is terminated.
-const SHELL_EXIT_GRACE: Duration = Duration::from_millis(1200);
+/// How long a Unix shell gets to exit on SIGHUP before SIGKILL.
+#[cfg(not(windows))]
+const SHELL_EXIT_GRACE: Duration = Duration::from_millis(600);
 
 enum PtyCmd {
-    Input(Vec<u8>),
     Resize(u16, u16),
     Kill,
     /// The child process ended (sent by its waiter thread).
@@ -1065,7 +1181,7 @@ enum PtyCmd {
 }
 
 struct Ring {
-    data: Vec<u8>,
+    data: VecDeque<u8>,
     /// Absolute stream offset of `data[0]`.
     base: u64,
 }
@@ -1076,13 +1192,15 @@ impl Ring {
     }
 
     fn push(&mut self, bytes: &[u8]) {
-        self.data.extend_from_slice(bytes);
+        self.data.extend(bytes);
         if self.data.len() > REPLAY_CAP + REPLAY_SLACK {
             let drop = self.data.len() - REPLAY_CAP;
+            // O(1) head advance in VecDeque (no 1 MiB memmove under the ring lock).
             self.data.drain(..drop);
             self.base += drop as u64;
-            // `drain` keeps the old capacity: release it so a busy PTY does not pin the peak.
-            self.data.shrink_to(REPLAY_CAP + REPLAY_SLACK * 2);
+            if self.data.capacity() > REPLAY_CAP + REPLAY_SLACK * 2 {
+                self.data.shrink_to(REPLAY_CAP + REPLAY_SLACK * 2);
+            }
         }
     }
 
@@ -1093,8 +1211,21 @@ impl Ring {
         if start >= self.data.len() {
             return (Vec::new(), from);
         }
-        let end = (start + max).min(self.data.len());
-        (self.data[start..end].to_vec(), self.base + end as u64)
+        let take = max.min(self.data.len() - start);
+        let mut out = Vec::with_capacity(take);
+        let (a, b) = self.data.as_slices();
+        if start < a.len() {
+            let first = take.min(a.len() - start);
+            out.extend_from_slice(&a[start..start + first]);
+            let rem = take - first;
+            if rem > 0 {
+                out.extend_from_slice(&b[..rem]);
+            }
+        } else {
+            let b_start = start - a.len();
+            out.extend_from_slice(&b[b_start..b_start + take]);
+        }
+        (out, self.base + (start + take) as u64)
     }
 
     /// Where a new subscriber should start replaying. If the ring has wrapped, begin after
@@ -1103,20 +1234,40 @@ impl Ring {
         if self.base == 0 {
             return 0;
         }
-        let scan = self.data.len().min(4096);
-        match self.data[..scan].iter().position(|b| *b == b'\n') {
+        match self.data.iter().take(4096).position(|&b| b == b'\n') {
             Some(i) => self.base + i as u64 + 1,
             None => self.base,
         }
     }
 }
 
+struct ClientCursor {
+    pos: AtomicU64,
+    /// Monotonic ms since `PtySession::started_at` when this client last advanced/acked.
+    last_active_ms: AtomicU64,
+    /// Parked clients keep the session alive without throttling the PTY reader.
+    parked: bool,
+}
+
+impl ClientCursor {
+    fn touch(&self, now_ms: u64) {
+        self.last_active_ms.store(now_ms, Ordering::Relaxed);
+    }
+}
+
 struct PtySession {
     id: String,
+    /// Dedicated stdin channel; dropped on teardown so a blocked writer can never stall `Kill`.
+    input_tx: Mutex<Option<std_mpsc::SyncSender<Vec<u8>>>>,
     cmd_tx: std_mpsc::Sender<PtyCmd>,
     ring: Mutex<Ring>,
+    /// Lock-free mirror of `ring.end()` for fast lag checks and coalescing decisions.
+    ring_end: AtomicU64,
     /// Bumped (to the ring end) whenever output arrives or the process exits.
     updates: watch::Sender<u64>,
+    started_at: Instant,
+    /// Set immediately on kill/teardown so the reader stops throttling and drains ConPTY to EOF.
+    killing: AtomicBool,
     exited: AtomicBool,
     /// Ends with its command (`PtyQuery::once`); kept in `finished` for replay after exit.
     once: bool,
@@ -1124,27 +1275,56 @@ struct PtySession {
     exit_code: Mutex<Option<u32>>,
     /// Set by the control thread once the shell is gone and the PTY is closed.
     closed: Arc<AtomicBool>,
-    /// Read cursor of every attached client (conn id -> absolute offset).
-    cursors: Mutex<HashMap<u64, Arc<AtomicU64>>>,
+    /// Read cursor of every attached client (conn id -> cursor).
+    cursors: Mutex<HashMap<u64, Arc<ClientCursor>>>,
+    /// Wakes the PTY reader when a client ACKs or teardown starts (replaces 10 ms sleep polling).
+    flow_wake: (Mutex<()>, Condvar),
     detached_since: Mutex<Option<Instant>>,
 }
 
 impl PtySession {
+    fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
     fn send(&self, cmd: PtyCmd) {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    fn send_input(&self, data: Vec<u8>) {
+        if self.killing.load(Ordering::Acquire) || self.exited.load(Ordering::Acquire) {
+            return;
+        }
+        let tx = self.input_tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(tx) = tx {
+            // Non-blocking fallback avoids stalling Tokio workers if a hung shell's stdin pipe is full.
+            let _ = tx.try_send(data);
+        }
+    }
+
+    fn wake_reader(&self) {
+        let _guard = self.flow_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.flow_wake.1.notify_all();
+    }
+
     fn kill(&self) {
+        self.killing.store(true, Ordering::SeqCst);
+        self.wake_reader();
         self.send(PtyCmd::Kill);
     }
 
-    /// How far the slowest attached client trails the newest output.
-    fn slowest_lag(&self) -> u64 {
-        let end = self.ring.lock().unwrap().end();
-        let cursors = self.cursors.lock().unwrap();
+    /// How far the slowest *actively ACKing* attached client trails the newest output.
+    /// Parked or occluded clients (no ACK for > `CLIENT_ACTIVE_WINDOW_MS`) do not stall the child.
+    fn active_slowest_lag(&self) -> u64 {
+        let end = self.ring_end.load(Ordering::Acquire);
+        let now = self.elapsed_ms();
+        let cursors = self.cursors.lock().unwrap_or_else(|e| e.into_inner());
         cursors
             .values()
-            .map(|c| end.saturating_sub(c.load(Ordering::Relaxed)))
+            .filter(|c| {
+                !c.parked && now.saturating_sub(c.last_active_ms.load(Ordering::Relaxed)) <= CLIENT_ACTIVE_WINDOW_MS
+            })
+            .map(|c| end.saturating_sub(c.pos.load(Ordering::Relaxed)))
             .max()
             .unwrap_or(0)
     }
@@ -1153,6 +1333,25 @@ impl PtySession {
 fn sessions() -> &'static Mutex<HashMap<String, Arc<PtySession>>> {
     static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<PtySession>>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Ends every live PTY session (e.g. on workspace switch) so old shells release their working
+/// directory and memory immediately, without blocking future spawns.
+pub fn close_all_sessions() {
+    let all: Vec<Arc<PtySession>> = match sessions().lock() {
+        Ok(mut map) => map.drain().map(|(_, s)| s).collect(),
+        Err(_) => return,
+    };
+    if let Ok(mut done) = finished().lock() {
+        done.clear();
+    }
+    for s in &all {
+        s.kill();
+    }
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < deadline && !all.iter().all(|s| s.closed.load(Ordering::Acquire)) {
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 /// App exit: ends every shell and waits (up to `timeout`) for each to close cleanly, so the
@@ -1170,7 +1369,7 @@ pub fn shutdown_all(timeout: Duration) {
     }
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline && !all.iter().all(|s| s.closed.load(Ordering::Acquire)) {
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 /// `once` sessions that have ended, oldest first. A client re-attaching to one (terminal engine
@@ -1307,61 +1506,96 @@ fn spawn_session(
         .map_err(|e| format!("PTY writer error: {}", e))?;
     let master = pair.master;
 
+    let (input_tx, input_rx) = std_mpsc::sync_channel::<Vec<u8>>(512);
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<PtyCmd>();
     let report_modes = Arc::new(ReportModes::default());
     let (updates, _) = watch::channel(0u64);
     let session = Arc::new(PtySession {
         id: id.to_string(),
+        input_tx: Mutex::new(Some(input_tx)),
         cmd_tx,
         ring: Mutex::new(Ring {
-            data: Vec::new(),
+            data: VecDeque::new(),
             base: 0,
         }),
+        ring_end: AtomicU64::new(0),
         updates,
+        started_at: Instant::now(),
+        killing: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         once: extra.once,
         exit_code: Mutex::new(None),
         closed: Arc::new(AtomicBool::new(false)),
         cursors: Mutex::new(HashMap::new()),
+        flow_wake: (Mutex::new(()), Condvar::new()),
         detached_since: Mutex::new(Some(Instant::now())),
     });
 
-    // Reader: PTY -> ring. Pauses (back-pressuring the child) while the slowest attached
-    // client is too far behind, so a runaway `cat` cannot flood the browser.
+    // Dedicated stdin writer thread: decoupled from Resize/Kill so a blocked ConPTY stdin pipe
+    // can never delay teardown or window resizing. Coalesces any queued keystrokes/pastes.
+    {
+        let report_modes = report_modes.clone();
+        std::thread::spawn(move || {
+            while let Ok(first) = input_rx.recv() {
+                let mut batch = drop_stale_reports(&first, &report_modes).unwrap_or(first);
+                while let Ok(more) = input_rx.try_recv() {
+                    let filtered = drop_stale_reports(&more, &report_modes).unwrap_or(more);
+                    batch.extend_from_slice(&filtered);
+                    if batch.len() >= 16 * 1024 {
+                        break;
+                    }
+                }
+                if batch.is_empty() {
+                    continue;
+                }
+                if writer.write_all(&batch).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+            drop(writer);
+        });
+    }
+
+    // Reader: PTY -> ring. Gently throttles when an *active* client falls far behind, but
+    // immediately bypasses throttling on teardown or if the client went idle/occluded so
+    // background builds and `ClosePseudoConsole` never deadlock.
     {
         let session = session.clone();
         let report_modes = report_modes.clone();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 32 * 1024];
             let mut scanner = ModeScanner::default();
-            // Bytes still to scan for ConPTY's startup cursor query (see `take_startup_dsr`).
-            let mut startup_scan = if cfg!(windows) { STARTUP_DSR_WINDOW } else { 0 };
+            let mut dsr = StartupDsrScanner::new(cfg!(windows));
             loop {
-                while !session.exited.load(Ordering::SeqCst) && session.slowest_lag() > FLOOD_LIMIT
+                while !session.killing.load(Ordering::Acquire)
+                    && !session.exited.load(Ordering::Acquire)
+                    && !SHUTTING_DOWN.load(Ordering::Acquire)
+                    && session.active_slowest_lag() > FLOOD_LIMIT
                 {
-                    std::thread::sleep(Duration::from_millis(10));
+                    let guard = session.flow_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = session
+                        .flow_wake
+                        .1
+                        .wait_timeout(guard, Duration::from_millis(50));
                 }
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let mut chunk = &buf[..n];
-                        let answered;
-                        if startup_scan > 0 {
-                            if let Some(rest) = take_startup_dsr(chunk) {
-                                startup_scan = 0;
-                                let _ = session.cmd_tx.send(PtyCmd::Input(b"\x1b[1;1R".to_vec()));
-                                answered = rest;
-                                chunk = &answered;
-                            } else {
-                                startup_scan = startup_scan.saturating_sub(n);
-                            }
+                        let (chunk, answered_dsr) = dsr.feed(&buf[..n]);
+                        if answered_dsr {
+                            session.send_input(b"\x1b[1;1R".to_vec());
                         }
-                        scanner.feed(chunk, &report_modes);
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        scanner.feed(&chunk, &report_modes);
                         let end = {
-                            let mut ring = session.ring.lock().unwrap();
-                            ring.push(chunk);
+                            let mut ring = session.ring.lock().unwrap_or_else(|e| e.into_inner());
+                            ring.push(&chunk);
                             ring.end()
                         };
+                        session.ring_end.store(end, Ordering::Release);
                         session.updates.send_replace(end);
                     }
                 }
@@ -1370,7 +1604,9 @@ fn spawn_session(
             // a moment so the close frame can report the exit code.
             if session.once {
                 let deadline = Instant::now() + Duration::from_millis(500);
-                while session.exit_code.lock().unwrap().is_none() && Instant::now() < deadline {
+                while session.exit_code.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                    && Instant::now() < deadline
+                {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
@@ -1379,11 +1615,11 @@ fn spawn_session(
             // session already dropped by `kill_pty` (tab closed / re-run) is not kept.
             let registered = sessions()
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(&session.id)
                 .is_some_and(|s| Arc::ptr_eq(s, &session));
             if session.once && registered {
-                let mut done = finished().lock().unwrap();
+                let mut done = finished().lock().unwrap_or_else(|e| e.into_inner());
                 done.retain(|s| s.id != session.id);
                 done.push(session.clone());
                 let excess = done.len().saturating_sub(MAX_FINISHED);
@@ -1392,44 +1628,63 @@ fn spawn_session(
             session.exited.store(true, Ordering::SeqCst);
             remove_session(&session);
             session.kill(); // make sure the control thread reaps the child
-            let end = session.ring.lock().unwrap().end();
+            let end = session.ring_end.load(Ordering::Acquire);
             session.updates.send_replace(end);
         });
     }
 
-    // Control thread: input, resize, kill, and child-exit detection. ConPTY does not close
-    // the output pipe when the child exits, so poll for it and then drop the master.
+    // Waiter thread: blocks on child exit so control thread never polls `try_wait`.
     let mut killer = child.clone_killer();
-    let child_done = Arc::new(AtomicBool::new(false));
+    let child_done = Arc::new((Mutex::new(false), Condvar::new()));
     {
-        // Block on the child's exit instead of polling `try_wait` every 400 ms.
         let exit_tx = session.cmd_tx.clone();
         let done = child_done.clone();
         let mut child = child;
         let session = session.clone();
         std::thread::spawn(move || {
             let status = child.wait();
-            *session.exit_code.lock().unwrap() = status.ok().map(|s| s.exit_code());
-            done.store(true, Ordering::Release);
+            *session.exit_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                status.ok().map(|s| s.exit_code());
+            {
+                let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
+                *finished = true;
+                done.1.notify_all();
+            }
             let _ = exit_tx.send(PtyCmd::Exited);
         });
     }
+
+    // Control thread: resize (coalesced), child-exit, and safe teardown.
     let closed = session.closed.clone();
+    let ctrl_session = session.clone();
     std::thread::spawn(move || {
         let mut last_size = (cols, rows);
+        let mut child_exited_naturally = false;
         loop {
             match cmd_rx.recv() {
-                Ok(PtyCmd::Input(data)) => {
-                    let data = drop_stale_reports(&data, &report_modes).unwrap_or(data);
-                    if data.is_empty() {
-                        continue;
+                Ok(PtyCmd::Resize(mut c, mut r)) => {
+                    // Drain any queued resizes so ConPTY only processes the latest dimensions.
+                    let mut stop = false;
+                    while let Ok(next) = cmd_rx.try_recv() {
+                        match next {
+                            PtyCmd::Resize(nc, nr) => {
+                                c = nc;
+                                r = nr;
+                            }
+                            PtyCmd::Exited => {
+                                child_exited_naturally = true;
+                                stop = true;
+                                break;
+                            }
+                            PtyCmd::Kill => {
+                                stop = true;
+                                break;
+                            }
+                        }
                     }
-                    if writer.write_all(&data).is_err() {
+                    if stop {
                         break;
                     }
-                    let _ = writer.flush();
-                }
-                Ok(PtyCmd::Resize(c, r)) => {
                     let size = (c.max(10), r.max(4));
                     // Redundant resizes make ConPTY redraw the prompt; skip them.
                     if size != last_size {
@@ -1443,37 +1698,88 @@ fn spawn_session(
                     }
                 }
                 Ok(PtyCmd::Exited) => {
-                    // let ConPTY flush the final output before closing it
-                    std::thread::sleep(Duration::from_millis(200));
+                    child_exited_naturally = true;
                     break;
                 }
                 Ok(PtyCmd::Kill) | Err(_) => break,
             }
         }
-        // Close the pseudoconsole first: ConPTY then sends its processes a close event and they
-        // exit on their own (history saved, no half-written output). ClosePseudoConsole can
-        // block until every console client has left, so it runs on a helper thread while this
-        // one enforces the grace period.
-        drop(writer);
-        let (gone_tx, gone_rx) = std_mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            drop(master);
-            let _ = gone_tx.send(());
-        });
-        let console_gone = gone_rx.recv_timeout(SHELL_EXIT_GRACE).is_ok();
-        if !console_gone || !child_done.load(Ordering::Acquire) {
-            // Still running: end the shell and everything it started while their console is
-            // still alive. If the console host disappears under a process that is still
-            // handling its close event (e.g. the app exits first), Windows fails that process
-            // with 0xc0000142 "The application was unable to start correctly".
-            #[cfg(windows)]
-            if let Some(tree) = &tree {
-                tree.terminate();
-            }
-            let _ = killer.kill();
-            // With the clients gone, closing the console finishes promptly.
-            let _ = gone_rx.recv_timeout(Duration::from_millis(1000));
+
+        // Unblock the reader unconditionally so ConPTY stdout drains to EOF during teardown,
+        // and close stdin so the writer thread exits cleanly.
+        ctrl_session.killing.store(true, Ordering::SeqCst);
+        ctrl_session.wake_reader();
+        if let Ok(mut tx) = ctrl_session.input_tx.lock() {
+            *tx = None;
         }
+
+        #[cfg(windows)]
+        {
+            if child_exited_naturally {
+                // Let ConPTY flush the child's final output before closing the pseudoconsole.
+                std::thread::sleep(Duration::from_millis(120));
+            } else {
+                // On Windows 11 (24H2/25H2), calling ClosePseudoConsole while pwsh.exe or a
+                // spawned child is still running/initializing causes 0xC0000142 / "Unknown Hard
+                // Error" as conhost.exe vanishes under live console clients. End the process tree
+                // first while the console is alive, wait briefly for exit, then close ConPTY.
+                if let Some(tree) = &tree {
+                    tree.terminate();
+                }
+                let _ = killer.kill();
+                let (lock, cvar) = &*child_done;
+                let deadline = Instant::now() + Duration::from_millis(800);
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (g, _) = cvar.wait_timeout(done, rem).unwrap_or_else(|e| e.into_inner());
+                    done = g;
+                }
+            }
+            let (gone_tx, gone_rx) = std_mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                drop(master);
+                let _ = gone_tx.send(());
+            });
+            if gone_rx.recv_timeout(Duration::from_millis(1000)).is_err() {
+                // Any lingering grandchild still holding the console: terminate the tree so
+                // ClosePseudoConsole can finish cleanly.
+                if let Some(tree) = &tree {
+                    tree.terminate();
+                }
+                let _ = killer.kill();
+                let _ = gone_rx.recv_timeout(Duration::from_millis(500));
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            if child_exited_naturally {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let (gone_tx, gone_rx) = std_mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                drop(master);
+                let _ = gone_tx.send(());
+            });
+            let (lock, cvar) = &*child_done;
+            let deadline = Instant::now() + SHELL_EXIT_GRACE;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (g, _) = cvar.wait_timeout(done, rem).unwrap_or_else(|e| e.into_inner());
+                done = g;
+            }
+            if !*done {
+                let _ = killer.kill();
+            }
+            let _ = gone_rx.recv_timeout(Duration::from_millis(500));
+        }
+
         closed.store(true, Ordering::Release);
     });
 
@@ -1538,20 +1844,24 @@ pub fn prewarm_default_shell(workspace: PathBuf) {
 struct Attachment {
     session: Arc<PtySession>,
     conn_id: u64,
-    cursor: Arc<AtomicU64>,
+    cursor: Arc<ClientCursor>,
 }
 
 impl Attachment {
-    fn new(session: Arc<PtySession>, start: u64) -> Self {
+    fn new(session: Arc<PtySession>, start: u64, parked: bool) -> Self {
         static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
         let conn_id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
-        let cursor = Arc::new(AtomicU64::new(start));
+        let cursor = Arc::new(ClientCursor {
+            pos: AtomicU64::new(start),
+            last_active_ms: AtomicU64::new(session.elapsed_ms()),
+            parked,
+        });
         session
             .cursors
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(conn_id, cursor.clone());
-        *session.detached_since.lock().unwrap() = None;
+        *session.detached_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Self {
             session,
             conn_id,
@@ -1562,11 +1872,17 @@ impl Attachment {
 
 impl Drop for Attachment {
     fn drop(&mut self) {
-        let mut cursors = self.session.cursors.lock().unwrap();
+        let mut cursors = self.session.cursors.lock().unwrap_or_else(|e| e.into_inner());
         cursors.remove(&self.conn_id);
         if cursors.is_empty() {
-            *self.session.detached_since.lock().unwrap() = Some(Instant::now());
+            *self
+                .session
+                .detached_since
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
+        drop(cursors);
+        self.session.wake_reader();
     }
 }
 
@@ -1580,22 +1896,28 @@ pub async fn ws_pty(
 
 /// Explicitly end a session (tab closed, agent relaunched, workspace changed).
 pub async fn kill_pty(Query(q): Query<KillQuery>) -> StatusCode {
-    finished().lock().unwrap().retain(|s| s.id != q.sid);
-    let session = sessions().lock().unwrap().remove(&q.sid);
+    finished()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|s| s.id != q.sid);
+    let session = sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&q.sid);
     if let Some(s) = session {
         s.kill();
     }
     StatusCode::NO_CONTENT
 }
 
-/// A parked client: counts as attached (so the shell is not reaped), keeps its cursor at the
-/// ring end (so it never holds the reader back), sends no output, and closes with 1000 when the
-/// shell exits. The client re-attaches normally (with replay) when the tab is shown again.
+/// A parked client: counts as attached (so the shell is not reaped), never throttles the reader,
+/// sends no output, and closes with 1000 when the shell exits. The client re-attaches normally
+/// (with replay) when the tab is shown again.
 async fn hold_parked(socket: WebSocket, sid: &str) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let session = sessions()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(sid)
         .filter(|s| !s.exited.load(Ordering::SeqCst))
         .cloned();
@@ -1605,13 +1927,16 @@ async fn hold_parked(socket: WebSocket, sid: &str) {
             .await;
         return;
     };
-    let end = session.ring.lock().unwrap().end();
-    let attachment = Attachment::new(session.clone(), end);
+    let end = session.ring_end.load(Ordering::Acquire);
+    let attachment = Attachment::new(session.clone(), end, true);
     let mut updates = session.updates.subscribe();
     let follow = async {
         loop {
             let exited = session.exited.load(Ordering::SeqCst);
-            attachment.cursor.store(session.ring.lock().unwrap().end(), Ordering::Relaxed);
+            attachment
+                .cursor
+                .pos
+                .store(session.ring_end.load(Ordering::Acquire), Ordering::Relaxed);
             if exited || updates.changed().await.is_err() {
                 return true;
             }
@@ -1641,6 +1966,7 @@ async fn hold_parked(socket: WebSocket, sid: &str) {
             .await;
     }
 }
+
 async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
     static NEXT_ANON: AtomicUsize = AtomicUsize::new(1);
     ensure_reaper();
@@ -1686,11 +2012,12 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
     };
 
     let (replay_start, replay_end) = {
-        let ring = session.ring.lock().unwrap();
+        let ring = session.ring.lock().unwrap_or_else(|e| e.into_inner());
         (ring.replay_start(), ring.end())
     };
-    let attachment = Attachment::new(session.clone(), replay_start);
+    let attachment = Attachment::new(session.clone(), replay_start, false);
     let cursor = attachment.cursor.clone();
+    let recv_cursor = attachment.cursor.clone();
     let mut updates = session.updates.subscribe();
 
     let acked = Arc::new(AtomicU64::new(0));
@@ -1705,6 +2032,7 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
             let mut pos = replay_start;
             let mut sent_bytes: u64 = 0;
             let mut ready_sent = false;
+            let mut last_send: Option<Instant> = None;
             loop {
                 // Marks the end of the replay so the client can stop muting terminal replies.
                 if !ready_sent && pos >= replay_end {
@@ -1725,10 +2053,10 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
                             .await;
                 }
 
-                // Read `exited` before the ring so output written just before exit is not lost.
+                // Wait until new bytes exist (or the session exited).
                 let exited = session.exited.load(Ordering::SeqCst);
-                let (chunk, next) = session.ring.lock().unwrap().read(pos, MAX_FRAME);
-                if chunk.is_empty() {
+                let avail = session.ring_end.load(Ordering::Acquire).saturating_sub(pos);
+                if avail == 0 {
                     if exited {
                         break;
                     }
@@ -1738,10 +2066,45 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
                     continue;
                 }
 
+                // Burst coalescing for live output: if we were idle (e.g. user pressed a key),
+                // flush immediately for 0 ms echo latency. Once a burst is active, wait up to
+                // `COALESCE_WINDOW` (4 ms) so dozens of tiny ConPTY chunks collapse into one
+                // binary WebSocket frame (preserving DEC 2026 sync frames and cutting lock/IPC
+                // overhead dramatically).
+                if ready_sent
+                    && !exited
+                    && avail < MAX_FRAME as u64
+                    && last_send.is_some_and(|t| t.elapsed() < IDLE_FLUSH_THRESHOLD)
+                {
+                    let deadline = tokio::time::Instant::now() + COALESCE_WINDOW;
+                    while !session.exited.load(Ordering::Acquire)
+                        && session.ring_end.load(Ordering::Acquire).saturating_sub(pos)
+                            < MAX_FRAME as u64
+                    {
+                        match tokio::time::timeout_at(deadline, updates.changed()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
+                        }
+                    }
+                }
+
+                let (chunk, next) = session
+                    .ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .read(pos, MAX_FRAME);
+                if chunk.is_empty() {
+                    if session.exited.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
+                }
+
                 // Output that wrapped out of the ring while we were stalled is simply skipped.
                 sent_bytes += chunk.len() as u64;
                 pos = next;
-                cursor.store(pos, Ordering::Relaxed);
+                cursor.pos.store(pos, Ordering::Relaxed);
+                last_send = Some(Instant::now());
                 if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
                     return;
                 }
@@ -1762,19 +2125,21 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
                 match msg {
                     Message::Text(txt) => match serde_json::from_str::<ClientPtyMsg>(&txt) {
                         Ok(ClientPtyMsg::Input { data }) => {
-                            session.send(PtyCmd::Input(data.into_bytes()))
+                            session.send_input(data.into_bytes());
                         }
                         Ok(ClientPtyMsg::Resize { cols, rows }) => {
-                            session.send(PtyCmd::Resize(cols, rows))
+                            session.send(PtyCmd::Resize(cols, rows));
                         }
                         Ok(ClientPtyMsg::Ack { bytes }) => {
                             acked.fetch_max(bytes, Ordering::Relaxed);
+                            recv_cursor.touch(session.elapsed_ms());
                             ack_notify.notify_one();
+                            session.wake_reader();
                         }
                         Ok(ClientPtyMsg::Kill) => session.kill(),
-                        Err(_) => session.send(PtyCmd::Input(txt.as_str().as_bytes().to_vec())),
+                        Err(_) => session.send_input(txt.as_str().as_bytes().to_vec()),
                     },
-                    Message::Binary(bytes) => session.send(PtyCmd::Input(bytes.to_vec())),
+                    Message::Binary(bytes) => session.send_input(bytes.to_vec()),
                     Message::Close(_) => break,
                     _ => {}
                 }
@@ -1800,7 +2165,11 @@ async fn handle_pty_socket(socket: WebSocket, q: PtyQuery, state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{drop_stale_reports, take_startup_dsr, ModeScanner, ReportModes};
+    use super::{
+        drop_stale_reports, ModeScanner, ReportModes, Ring, StartupDsrScanner, REPLAY_CAP,
+        REPLAY_SLACK,
+    };
+    use std::collections::VecDeque;
 
     /// A `once` session ends with its command, reports the exit code, and is kept for replay so
     /// re-attaching does not run the command again.
@@ -1841,11 +2210,66 @@ mod tests {
     }
 
     #[test]
-    fn strips_conpty_startup_query() {
-        let out = take_startup_dsr(b"\x1b[?9001h\x1b[?1004h\x1b[6n").unwrap();
-        assert_eq!(out, b"\x1b[?9001h\x1b[?1004h");
-        assert_eq!(take_startup_dsr(b"a\x1b[6nb").unwrap(), b"ab");
-        assert!(take_startup_dsr(b"\x1b[?25h PS C:\\> ").is_none());
+    fn strips_conpty_startup_query_including_split_chunks() {
+        let mut sc = StartupDsrScanner::new(true);
+        let (out, hit) = sc.feed(b"\x1b[?9001h\x1b[?1004h\x1b[6n");
+        assert!(hit);
+        assert_eq!(out.as_ref(), b"\x1b[?9001h\x1b[?1004h");
+
+        // Split across two reads: `ESC[` at end of chunk 1, `6n` at start of chunk 2.
+        let mut split = StartupDsrScanner::new(true);
+        let (o1, h1) = split.feed(b"abc\x1b[");
+        assert!(!h1);
+        assert_eq!(o1.as_ref(), b"abc");
+        let (o2, h2) = split.feed(b"6nxyz");
+        assert!(h2);
+        assert_eq!(o2.as_ref(), b"xyz");
+
+        // Non-matching `ESC[` prefix is emitted intact on the next chunk.
+        let mut nomatch = StartupDsrScanner::new(true);
+        let (n1, mh1) = nomatch.feed(b"hi\x1b[");
+        assert!(!mh1);
+        assert_eq!(n1.as_ref(), b"hi");
+        let (n2, mh2) = nomatch.feed(b"2J");
+        assert!(!mh2);
+        assert_eq!(n2.as_ref(), b"\x1b[2J");
+    }
+
+    #[test]
+    fn ring_deque_wraps_and_reads_across_slices() {
+        let mut r = Ring {
+            data: VecDeque::new(),
+            base: 0,
+        };
+        let block = vec![b'a'; 64 * 1024];
+        for _ in 0..24 {
+            r.push(&block);
+        }
+        assert!(r.base > 0);
+        assert!(r.data.len() <= REPLAY_CAP + REPLAY_SLACK);
+        let (chunk, next) = r.read(r.base, 128 * 1024);
+        assert_eq!(chunk.len(), 128 * 1024);
+        assert_eq!(next, r.base + 128 * 1024);
+        assert!(chunk.iter().all(|&b| b == b'a'));
+    }
+
+    #[test]
+    fn rapid_kill_tears_down_cleanly() {
+        use super::{get_or_create, SpawnExtra};
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir();
+        let extra = SpawnExtra::default();
+        let sid = format!("test-kill-{}", std::process::id());
+        let s = get_or_create(&sid, 80, 24, &dir, None, &extra).unwrap();
+        // Kill immediately (exercises mid-startup ConPTY teardown path without hanging).
+        s.kill();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.closed.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(s.closed.load(Ordering::Acquire), "session should close cleanly on rapid kill");
     }
 
     #[test]
@@ -1859,5 +2283,7 @@ mod tests {
         sc.feed(b"x\x1b[?100", &modes);
         sc.feed(b"3l\x1b[?1004l", &modes);
         assert_eq!(drop_stale_reports(report, &modes).unwrap(), b"ab\x1b[A");
+        // Plain arrow keys allocate nothing and pass through untouched.
+        assert!(drop_stale_reports(b"\x1b[A\x1b[B", &modes).is_none());
     }
 }

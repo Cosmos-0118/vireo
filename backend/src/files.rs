@@ -174,8 +174,9 @@ async fn switch_workspace(state: &AppState, target: PathBuf) -> WorkspaceInfo {
     crate::state::save_last_workspace(&cleaned_path);
     state.checkpoints.write().await.clear();
     state.git_cache.invalidate_volatile();
-    // Agent processes keep their working directory open; end them so the old folder is released.
+    // Agent and terminal processes keep their working directory open; end them so the old folder is released.
     state.sessions.close_all().await;
+    tokio::task::spawn_blocking(crate::pty::close_all_sessions).await.ok();
     let _ = state.watcher_retarget_tx.send(cleaned_path.clone()).await;
     let _ = state.events_tx.send(WorkspaceEvent::WorkspaceSwitched {
         path: cleaned_str.clone(),

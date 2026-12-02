@@ -535,7 +535,7 @@ pub fn resolve(ws: &Path, p: &str) -> Result<PathBuf, String> {
                 return resolve(ws, &p_s[ws_s.len() + 1..]);
             }
         }
-        return Err(format!("path is outside the workspace: {p}"));
+        return Err(format!("path is outside the workspace: {p} (vx workspace: {ws_s})"));
     }
     let mut out = ws.to_path_buf();
     for comp in pb.components() {

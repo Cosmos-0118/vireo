@@ -1931,10 +1931,12 @@ export function App() {
     }
   };
 
-  const handleAskAgent = (text: string) => {
+  const handleAskAgent = useCallback((text: string) => {
     setShowAgent(true);
     setAgentDraftAppend({ id: Date.now(), text });
-  };
+  }, []);
+  const handleToggleTerminalMaximize = useCallback(() => setTerminalMaximized((v) => !v), []);
+  const handleCloseTerminal = useCallback(() => setShowTerminal(false), []);
 
   const handleSwitchWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3031,9 +3033,9 @@ export function App() {
                     newShellSignal={newShellSignal}
                     newShellCwd={newShellCwd}
                     maximized={terminalMaximized}
-                    onToggleMaximize={() => setTerminalMaximized((v) => !v)}
+                    onToggleMaximize={handleToggleTerminalMaximize}
                     onSendOutputToAgent={handleAskAgent}
-                    onClosePanel={() => setShowTerminal(false)}
+                    onClosePanel={handleCloseTerminal}
                     visible={showTerminal}
                     onLiveTasksChange={handleLiveTasksChange}
                     focusTask={focusTask}

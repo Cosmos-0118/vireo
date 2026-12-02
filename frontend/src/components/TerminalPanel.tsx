@@ -140,7 +140,7 @@ const PARK_AFTER_MS = 5 * 60_000;
  * tab again re-attaches and the backend replays the screen. Agent and task tabs are never
  * parked: their process can end on its own, and its final output must stay readable.
  */
-const SingleTerminal: React.FC<SingleTerminalProps> = (props) => {
+const SingleTerminal: React.FC<SingleTerminalProps> = React.memo((props) => {
   const { tab, active, visible, theme, workspaceKey, onExit } = props;
   const shown = active && visible;
   const canPark = (tab.kind ?? 'shell') === 'shell' && !tab.cmd && !tab.taskId;
@@ -160,7 +160,15 @@ const SingleTerminal: React.FC<SingleTerminalProps> = (props) => {
     return (
       <div
         className="h-full w-full box-border font-mono text-[12px] text-[var(--text-dim)]"
-        style={{ display: active ? 'block' : 'none', background: theme.terminal.background, padding: '6px 0 4px 12px' }}
+        style={{
+          position: 'absolute',
+          inset: 0,
+          visibility: active ? 'visible' : 'hidden',
+          pointerEvents: active ? 'auto' : 'none',
+          zIndex: active ? 1 : 0,
+          background: theme.terminal.background,
+          padding: '6px 0 4px 12px',
+        }}
       >
         [Process exited]
       </div>
@@ -178,14 +186,14 @@ const SingleTerminal: React.FC<SingleTerminalProps> = (props) => {
     );
   }
   return <LiveTerminal {...props} />;
-};
+});
 
 const ParkedTerminal: React.FC<{ sid: string; onExit: () => void }> = ({ sid, onExit }) => {
   useParkedPty(sid, onExit);
   return null;
 };
 
-const LiveTerminal: React.FC<SingleTerminalProps> = ({
+const LiveTerminal: React.FC<SingleTerminalProps> = React.memo(({
   tab,
   active,
   visible,
@@ -196,8 +204,10 @@ const LiveTerminal: React.FC<SingleTerminalProps> = ({
 }) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const isAgent = tab.kind === 'agent';
+  const sid = ptySid(workspaceKey, tab);
+  const handleExit = React.useCallback((code: number | null) => onExit(sid, code), [onExit, sid]);
   const { termRef } = usePtyTerminal(hostRef, {
-    sessionKey: ptySid(workspaceKey, tab),
+    sessionKey: sid,
     cmd: tab.cmd,
     // Task tabs end with their command, so the tab (and the Run menu) knows when it is done.
     once: !!tab.taskId,
@@ -211,7 +221,7 @@ const LiveTerminal: React.FC<SingleTerminalProps> = ({
     scrollback: isAgent ? 3000 : 1500,
     exitMessage: isAgent ? '[Agent session ended]' : '[Process exited]',
     focusOnOpen: isAgent,
-    onExit: (code) => onExit(ptySid(workspaceKey, tab), code),
+    onExit: handleExit,
   });
 
   useEffect(() => {
@@ -223,7 +233,13 @@ const LiveTerminal: React.FC<SingleTerminalProps> = ({
     <div
       className="h-full w-full box-border"
       style={{
-        display: active ? 'block' : 'none',
+        // Keep inactive tabs laid out at the viewport's exact dimensions so switching tabs never
+        // triggers 0x0 -> WxH resize storms or ConPTY redraws; visibility:hidden skips painting.
+        position: 'absolute',
+        inset: 0,
+        visibility: active ? 'visible' : 'hidden',
+        pointerEvents: active ? 'auto' : 'none',
+        zIndex: active ? 1 : 0,
         background: theme.terminal.background,
         // No right padding: xterm reserves its own scrollbar lane on the right, so padding there
         // would double the gutter and the text would stop well short of the panel edge.
@@ -234,7 +250,7 @@ const LiveTerminal: React.FC<SingleTerminalProps> = ({
       <div ref={hostRef} className="h-full w-full" />
     </div>
   );
-};
+});
 
 interface LauncherMenuProps {
   anchor: DOMRect;
@@ -424,7 +440,7 @@ interface TerminalPanelProps {
   focusTask?: { taskId: string; n: number } | null;
 }
 
-export const TerminalPanel: React.FC<TerminalPanelProps> = ({
+export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
   theme,
   workspacePath,
   pendingCommand,
@@ -451,6 +467,18 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     { id: 'shell-1', title: shellTitle, kind: 'shell' },
   ]);
   const [activeId, setActiveId] = useState<string>('shell-1');
+
+  // Switching workspaces closes old backend PTYs; reset tab state so old agent/task tabs from the
+  // previous repository are not revived inside the new folder.
+  const prevWsRef = useRef(workspacePath);
+  useEffect(() => {
+    if (prevWsRef.current && workspacePath && prevWsRef.current !== workspacePath) {
+      setTabs([{ id: 'shell-1', title: shellTitle, kind: 'shell' }]);
+      setActiveId('shell-1');
+      setExited(new Map());
+    }
+    prevWsRef.current = workspacePath;
+  }, [workspacePath]);
   // Name plain shell tabs after the real shell (zsh/bash on macOS/Linux) once the backend says.
   useEffect(() => {
     if (getBootstrap()?.shell || IS_WINDOWS_UA) return;
@@ -778,4 +806,4 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       )}
     </div>
   );
-};
+});
