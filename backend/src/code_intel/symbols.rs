@@ -1226,7 +1226,7 @@ pub(crate) fn scan_workspace_index(ws: &Path, root: &Path) -> Vec<IndexedFile> {
             for part in misses.chunks(chunk) {
                 let parsed = &parsed;
                 s.spawn(move || {
-                    let ident = lazy_re!(r"[A-Za-z_][A-Za-z0-9_]{2,}");
+                    let ident = lazy_re!(r"[A-Za-z_][A-Za-z0-9_]*");
                     let mut local = Vec::with_capacity(part.len());
                     for p in part {
                         let Ok(text) = std::fs::read_to_string(&p.full) else { continue };
