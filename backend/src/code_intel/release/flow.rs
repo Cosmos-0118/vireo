@@ -49,22 +49,50 @@ pub struct Report {
     pub tag: String,
     pub ok: bool,
     pub checks: Vec<Check>,
+    /// `verify` only: nothing is wrong yet, but CI or the GitHub release has not finished.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// Where to follow a pending release (the CI run, or the repo's Actions page).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_url: Option<String>,
+    /// What to do next while pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
     #[serde(skip)]
     verifying: bool,
 }
 
 impl Report {
     fn new(version: &Ver, tag: String, checks: Vec<Check>) -> Report {
-        Report { version: version.to_string(), tag, ok: !checks.iter().any(|c| c.status == "fail"), checks, verifying: false }
+        Report {
+            version: version.to_string(),
+            tag,
+            ok: !checks.iter().any(|c| c.status == "fail"),
+            checks,
+            pending: false,
+            ci_url: None,
+            next_step: None,
+            verifying: false,
+        }
     }
 
     pub fn render(&self) -> String {
         let head = format!("release {} ({})\n", self.version, self.tag);
-        let tail = match (self.verifying, self.ok) {
-            (false, true) => "ready to release\n",
-            (false, false) => "✖ not ready: fix the failed checks above\n",
-            (true, true) => "release looks healthy\n",
-            (true, false) => "✖ release has problems (see above)\n",
+        let tail = if !self.verifying {
+            if self.ok { "ready to release\n".to_string() } else { "✖ not ready: fix the failed checks above\n".to_string() }
+        } else if !self.ok {
+            "✖ release has problems (see above)\n".to_string()
+        } else if self.pending {
+            let mut t = String::from("⏳ release pending: CI or the GitHub release has not finished yet\n");
+            if let Some(u) = &self.ci_url {
+                t.push_str(&format!("  ci: {u}\n"));
+            }
+            if let Some(n) = &self.next_step {
+                t.push_str(&format!("  next: {n}\n"));
+            }
+            t
+        } else {
+            "✔ release looks healthy\n".to_string()
         };
         format!("{head}{}{tail}", render_checks(&self.checks))
     }
@@ -675,50 +703,274 @@ pub fn draft(ctx: &Ctx, version: Option<&str>, notes_file: Option<&str>, dry_run
     let url = out.lines().last().unwrap_or("");
     Ok(format!("draft {tag}: {} from `{notes_rel}` \u{2192} {url}\nstill a draft: nothing is public, no tag pushed\n{next}", if existing.is_some() { "notes updated" } else { "created" }))
 }
-pub fn verify(ctx: &Ctx, target: &Ver) -> Report {
+const RUN_FIELDS: &str = "databaseId,name,workflowName,status,conclusion,url,headSha,event";
+/// Workflow-run states that mean "not finished yet".
+const LIVE_RUN: [&str; 5] = ["queued", "in_progress", "waiting", "requested", "pending"];
+
+fn run_is_live(r: &Value) -> bool {
+    r["status"].as_str().is_some_and(|s| LIVE_RUN.contains(&s))
+}
+
+fn parse_runs(out: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(out).ok().and_then(|j| j.as_array().cloned()).unwrap_or_default()
+}
+
+/// Runs for `tag`: those GitHub already indexes under the tag's branch ref, else (CI mode) recent
+/// `push` runs whose head commit is the tag's commit, which show up before the branch index does.
+fn runs_for_tag(ws: &Path, tag: &str, ci_mode: bool) -> Vec<Value> {
+    let by_branch = gh_cmd(ws, &["run", "list", "--branch", tag, "--limit", "5", "--json", RUN_FIELDS], 30)
+        .ok()
+        .filter(|r| r.0)
+        .map(|r| parse_runs(&r.1))
+        .unwrap_or_default();
+    if !by_branch.is_empty() || !ci_mode {
+        return by_branch;
+    }
+    let Ok(sha) = git_ok(ws, &["rev-list", "-n1", tag]) else { return by_branch };
+    gh_cmd(ws, &["run", "list", "--event", "push", "--limit", "10", "--json", RUN_FIELDS], 30)
+        .ok()
+        .filter(|r| r.0)
+        .map(|r| parse_runs(&r.1))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r["headSha"].as_str().is_some_and(|h| h == sha.trim()))
+        .collect()
+}
+
+/// What `gh` says about the GitHub release of a tag.
+#[derive(Clone, Debug)]
+pub(crate) enum ReleaseFact {
+    Found { state: &'static str, assets: usize, checksums: bool, url: String },
+    Missing,
+    Error(String),
+}
+
+/// Everything `verify` learns from git and `gh`, separated from the verdict so the verdict is a
+/// pure function (unit-tested without a network or a real `gh`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VerifyFacts {
+    pub local_tag: bool,
+    /// `None`: no `origin`. `Some(None)`: origin unreachable. `Some(Some(pushed))`.
+    pub remote_tag: Option<Option<bool>>,
+    /// `(owner, repo)` of a GitHub `origin`.
+    pub repo: Option<(String, String)>,
+    pub release: Option<ReleaseFact>,
+    /// Workflow runs for the tag, newest first.
+    pub runs: Vec<Value>,
+}
+
+fn gather_facts(ctx: &Ctx, tag: &str, ci_mode: bool) -> VerifyFacts {
     let ws = &ctx.ws;
+    let mut f = VerifyFacts {
+        local_tag: git(ws, &["rev-parse", "-q", "--verify", &format!("refs/tags/{tag}")]).is_ok_and(|g| g.ok),
+        ..Default::default()
+    };
+    if has_origin(ws) {
+        f.remote_tag = Some(match git_t(ws, &["ls-remote", "--tags", "origin", &format!("refs/tags/{tag}")], 30) {
+            Ok(g) if g.ok => Some(!g.out.is_empty()),
+            _ => None,
+        });
+    }
+    f.repo = notes::github_repo(ws);
+    if f.repo.is_some() {
+        f.release = Some(match gh_cmd(ws, &["release", "view", tag, "--json", "isDraft,isPrerelease,url,assets"], 30) {
+            Ok((true, out, _)) => {
+                let j: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+                let assets = j["assets"].as_array();
+                ReleaseFact::Found {
+                    state: if j["isDraft"].as_bool() == Some(true) {
+                        "draft"
+                    } else if j["isPrerelease"].as_bool() == Some(true) {
+                        "prerelease"
+                    } else {
+                        "published"
+                    },
+                    assets: assets.map_or(0, Vec::len),
+                    checksums: assets.is_some_and(|a| a.iter().any(|x| x["name"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains("sha256")))),
+                    url: j["url"].as_str().unwrap_or("").to_string(),
+                }
+            }
+            Ok((false, ..)) => ReleaseFact::Missing,
+            Err(e) => ReleaseFact::Error(e),
+        });
+        f.runs = runs_for_tag(ws, tag, ci_mode);
+    }
+    f
+}
+
+pub fn verify(ctx: &Ctx, target: &Ver) -> Report {
     let tag = ctx.tag_for(target);
+    let mode = ctx.mode();
+    // A tag push is expected to start CI only in `ci` mode with a workflow whose filters match the tag.
+    let ci_expected = mode == "ci" && ctx.ci_workflow_details().iter().any(|w| ci::tag_matches_patterns(&tag, &w.tag_patterns));
+    let facts = gather_facts(ctx, &tag, mode == "ci");
+    judge(&mode, ci_expected, target, tag, facts)
+}
+
+/// The verdict: checks for what exists, and `pending` (never "healthy") while CI or the GitHub
+/// release is still unfinished. A real failure always wins over pending.
+pub(crate) fn judge(mode: &str, ci_expected: bool, target: &Ver, tag: String, facts: VerifyFacts) -> Report {
+    let ver = target.to_string();
     let mut v: Vec<Check> = Vec::new();
-    v.push(if git(ws, &["rev-parse", "-q", "--verify", &format!("refs/tags/{tag}")]).is_ok_and(|g| g.ok) {
+    let (mut pending, mut ci_url, mut next_step): (bool, Option<String>, Option<String>) = (false, None, None);
+    v.push(if facts.local_tag {
         ck("tag-local", "ok", "Local tag", format!("`{tag}`"))
     } else {
         ck("tag-local", "fail", "Local tag", format!("`{tag}` not found"))
     });
-    if has_origin(ws) {
-        v.push(match git_t(ws, &["ls-remote", "--tags", "origin", &format!("refs/tags/{tag}")], 30) {
-            Ok(g) if g.ok && !g.out.is_empty() => ck("tag-remote", "ok", "Remote tag", "present on origin"),
-            Ok(g) if g.ok => ck("tag-remote", "fail", "Remote tag", "not pushed to origin"),
-            _ => ck("tag-remote", "warn", "Remote tag", "could not reach origin"),
-        });
+    let pushed = facts.remote_tag == Some(Some(true));
+    match facts.remote_tag {
+        Some(Some(true)) => v.push(ck("tag-remote", "ok", "Remote tag", "present on origin")),
+        Some(Some(false)) => v.push(ck("tag-remote", "fail", "Remote tag", "not pushed to origin")),
+        Some(None) => v.push(ck("tag-remote", "warn", "Remote tag", "could not reach origin")),
+        None => {}
     }
-    if notes::github_repo(ws).is_some() {
-        v.push(match gh_cmd(ws, &["release", "view", &tag, "--json", "isDraft,isPrerelease,url,assets"], 30) {
-            Ok((true, out, _)) => {
-                let j: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
-                let n = j["assets"].as_array().map_or(0, Vec::len);
-                let sums = j["assets"].as_array().is_some_and(|a| a.iter().any(|x| x["name"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains("sha256"))));
-                let state = if j["isDraft"].as_bool() == Some(true) { "draft" } else if j["isPrerelease"].as_bool() == Some(true) { "prerelease" } else { "published" };
-                ck("release", if state == "draft" { "warn" } else { "ok" }, "GitHub release", format!("{state}, {n} asset(s){}, {}", if sums { " incl. checksums" } else { "" }, j["url"].as_str().unwrap_or("")))
-            }
-            Ok((false, ..)) => ck("release", "warn", "GitHub release", "not found (yet)"),
-            Err(e) => ck("release", "warn", "GitHub release", e),
-        });
-        v.push(match gh_cmd(ws, &["run", "list", "--branch", &tag, "--limit", "3", "--json", "name,status,conclusion,url"], 30) {
-            Ok((true, out, _)) => match serde_json::from_str::<Value>(&out).ok().and_then(|j| j.as_array().cloned()) {
-                Some(runs) if !runs.is_empty() => {
-                    let r = &runs[0];
-                    let (st, con) = (r["status"].as_str().unwrap_or(""), r["conclusion"].as_str().unwrap_or(""));
-                    let status = match (st, con) {
-                        ("completed", "success") => "ok",
-                        ("completed", _) => "fail",
-                        _ => "warn",
-                    };
-                    ck("ci", status, "CI run", format!("{} {}{} {}", r["name"].as_str().unwrap_or("workflow"), st, if con.is_empty() { String::new() } else { format!("/{con}") }, r["url"].as_str().unwrap_or("")))
+    if let Some((owner, repo)) = &facts.repo {
+        let actions_url = format!("https://github.com/{owner}/{repo}/actions");
+        let waiting_on_ci = ci_expected && pushed;
+        let release = facts.release.clone().unwrap_or(ReleaseFact::Missing);
+        v.push(match release {
+            ReleaseFact::Found { state, assets, checksums, url } => {
+                if state == "draft" && (waiting_on_ci || mode == "gh") {
+                    pending = true;
+                    ci_url = (!url.is_empty()).then(|| url.clone());
+                    next_step = Some(format!("the release is still a draft: review it, then publish with `gh release edit {tag} --draft=false`, and re-run `vx release verify {ver}`"));
                 }
-                _ => ck("ci", "skip", "CI run", "no workflow run for this tag"),
-            },
-            _ => ck("ci", "skip", "CI run", "unavailable"),
+                ck("release", if state == "draft" { "warn" } else { "ok" }, "GitHub release", format!("{state}, {assets} asset(s){}, {url}", if checksums { " incl. checksums" } else { "" }))
+            }
+            // In `gh` mode `publish` creates the release itself: a missing one is a failure, not a wait.
+            ReleaseFact::Missing if mode == "gh" => {
+                ck("release", "fail", "GitHub release", format!("not found: run `vx release publish {ver}` or `gh release create {tag}`"))
+            }
+            ReleaseFact::Missing => {
+                if waiting_on_ci {
+                    pending = true;
+                    ci_url = Some(actions_url.clone());
+                    next_step = Some(format!("re-run `vx release verify {ver}` in a moment or check {actions_url}"));
+                }
+                ck("release", "warn", "GitHub release", "not found (yet)")
+            }
+            ReleaseFact::Error(e) => ck("release", "warn", "GitHub release", e),
+        });
+        v.push(if let Some(r) = facts.runs.first() {
+            let (st, con) = (r["status"].as_str().unwrap_or(""), r["conclusion"].as_str().unwrap_or(""));
+            let status = match (st, con) {
+                ("completed", "success") => "ok",
+                ("completed", _) => "fail",
+                _ => "warn",
+            };
+            if let Some(live) = facts.runs.iter().find(|r| run_is_live(r)) {
+                pending = true;
+                ci_url = live["url"].as_str().map(str::to_string).or(ci_url.take());
+                next_step = Some(match live["databaseId"].as_u64() {
+                    Some(id) => format!("`gh run watch {id}` or re-run `vx release verify {ver}`"),
+                    None => format!("re-run `vx release verify {ver}` in a moment"),
+                });
+            }
+            let name = r["workflowName"].as_str().filter(|n| !n.is_empty()).or(r["name"].as_str()).unwrap_or("workflow");
+            ck("ci", status, "CI run", format!("{name} {st}{} {}", if con.is_empty() { String::new() } else { format!("/{con}") }, r["url"].as_str().unwrap_or("")))
+        } else if waiting_on_ci {
+            pending = true;
+            ci_url.get_or_insert_with(|| actions_url.clone());
+            next_step.get_or_insert_with(|| format!("re-run `vx release verify {ver}` in a moment or check {actions_url}"));
+            ck("ci", "warn", "CI run", "no workflow run for this tag yet (CI may still be starting)")
+        } else {
+            ck("ci", "skip", "CI run", "no workflow run for this tag")
         });
     }
-    Report { verifying: true, ..Report::new(target, tag, v) }
+    let mut report = Report { verifying: true, ..Report::new(target, tag, v) };
+    report.pending = pending && report.ok;
+    if report.pending {
+        report.ci_url = ci_url;
+        report.next_step = next_step;
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ver() -> Ver {
+        Ver::parse("1.2.3").unwrap()
+    }
+
+    fn facts(release: ReleaseFact, runs: Vec<Value>) -> VerifyFacts {
+        VerifyFacts {
+            local_tag: true,
+            remote_tag: Some(Some(true)),
+            repo: Some(("acme".into(), "app".into())),
+            release: Some(release),
+            runs,
+        }
+    }
+
+    #[test]
+    fn live_run_makes_the_release_pending_with_link_and_next_step() {
+        let run = json!({"databaseId": 42, "workflowName": "release", "status": "in_progress", "conclusion": "", "url": "https://github.com/acme/app/actions/runs/42"});
+        let r = judge("ci", true, &ver(), "v1.2.3".into(), facts(ReleaseFact::Missing, vec![run]));
+        assert!(r.ok && r.pending, "{}", r.render());
+        assert_eq!(r.ci_url.as_deref(), Some("https://github.com/acme/app/actions/runs/42"));
+        assert!(r.next_step.as_deref().unwrap().contains("gh run watch 42"));
+        let t = r.render();
+        assert!(t.contains("⏳ release pending") && !t.contains("release looks healthy") && t.contains("actions/runs/42"), "{t}");
+        let j = serde_json::to_value(&r).unwrap();
+        assert_eq!(j["pending"], true);
+        assert!(j["ci_url"].is_string() && j["next_step"].is_string());
+    }
+
+    #[test]
+    fn ci_mode_without_a_run_or_release_yet_is_pending_with_the_actions_page() {
+        let r = judge("ci", true, &ver(), "v1.2.3".into(), facts(ReleaseFact::Missing, vec![]));
+        assert!(r.pending && r.ok, "{}", r.render());
+        assert_eq!(r.ci_url.as_deref(), Some("https://github.com/acme/app/actions"));
+        assert!(r.next_step.as_deref().unwrap().contains("vx release verify 1.2.3"));
+        // A draft release in ci mode also waits for someone to publish it.
+        let draft = ReleaseFact::Found { state: "draft", assets: 3, checksums: true, url: "https://github.com/acme/app/releases/tag/v1.2.3".into() };
+        let ok_run = json!({"status": "completed", "conclusion": "success", "workflowName": "release", "url": "u"});
+        let r = judge("ci", true, &ver(), "v1.2.3".into(), facts(draft, vec![ok_run]));
+        assert!(r.pending && r.next_step.as_deref().unwrap().contains("draft=false"), "{}", r.render());
+    }
+
+    #[test]
+    fn healthy_only_when_published_and_ci_succeeded() {
+        let done = ReleaseFact::Found { state: "published", assets: 2, checksums: true, url: "u".into() };
+        let ok_run = json!({"status": "completed", "conclusion": "success", "workflowName": "release", "url": "u"});
+        let r = judge("ci", true, &ver(), "v1.2.3".into(), facts(done, vec![ok_run]));
+        assert!(r.ok && !r.pending && r.ci_url.is_none() && r.next_step.is_none());
+        assert!(r.render().contains("release looks healthy"), "{}", r.render());
+        let j = serde_json::to_value(&r).unwrap();
+        assert!(j.get("pending").is_none() && j.get("ci_url").is_none(), "{j}");
+    }
+
+    #[test]
+    fn gh_mode_missing_release_fails_and_draft_is_pending() {
+        let r = judge("gh", false, &ver(), "v1.2.3".into(), facts(ReleaseFact::Missing, vec![]));
+        assert!(!r.ok && !r.pending, "{}", r.render());
+        let line = r.checks.iter().find(|c| c.id == "release").unwrap();
+        assert_eq!(line.status, "fail");
+        assert!(line.detail.contains("vx release publish 1.2.3") && line.detail.contains("gh release create v1.2.3"), "{}", line.detail);
+        assert!(r.render().contains("release has problems"));
+        let draft = ReleaseFact::Found { state: "draft", assets: 0, checksums: false, url: "u".into() };
+        let r = judge("gh", false, &ver(), "v1.2.3".into(), facts(draft, vec![]));
+        assert!(r.ok && r.pending && r.next_step.as_deref().unwrap().contains("gh release edit v1.2.3 --draft=false"), "{}", r.render());
+    }
+
+    #[test]
+    fn a_failed_run_beats_pending() {
+        let bad = json!({"status": "completed", "conclusion": "failure", "workflowName": "release", "url": "u"});
+        let r = judge("ci", true, &ver(), "v1.2.3".into(), facts(ReleaseFact::Missing, vec![bad]));
+        assert!(!r.ok && !r.pending, "{}", r.render());
+    }
+
+    #[test]
+    fn run_states_that_count_as_live() {
+        for s in ["queued", "in_progress", "waiting", "requested", "pending"] {
+            assert!(run_is_live(&json!({ "status": s })), "{s}");
+        }
+        assert!(!run_is_live(&json!({"status": "completed"})));
+        assert_eq!(parse_runs("[{\"status\":\"queued\"}]").len(), 1);
+        assert!(parse_runs("not json").is_empty());
+    }
 }

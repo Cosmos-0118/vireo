@@ -743,3 +743,269 @@ pub(crate) fn missing_path_err(ws: &Path, display: &str, want_files: bool, want_
         format!("{display} not found")
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Fair output budgets
+// ---------------------------------------------------------------------------------------------
+
+/// Max-min fair ("water-filling") split of `total` bytes over items of the given natural `lens`.
+/// Every item at or under the fair share keeps its full length; what they leave unused is shared
+/// equally by the larger ones, whatever their order. Each item is also guaranteed at least
+/// `min(total / n, min_floor)` (or its whole length when shorter), so an early large item can never
+/// starve a later one. The result sums to at most `total`.
+pub(crate) fn water_fill_budgets(lens: &[usize], total: usize, min_floor: usize) -> Vec<usize> {
+    let n = lens.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let floor = (total / n).min(min_floor);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| lens[i]);
+    let mut alloc = vec![0usize; n];
+    let mut remaining = total;
+    for (pos, &i) in order.iter().enumerate() {
+        let left = n - pos;
+        let share = remaining / left;
+        if lens[i] <= share {
+            alloc[i] = lens[i];
+            remaining -= lens[i];
+        } else {
+            // Everything from here on is larger than the fair share: split what is left evenly.
+            let extra = remaining % left;
+            for (k, &j) in order[pos..].iter().enumerate() {
+                alloc[j] = (share + usize::from(k < extra)).min(lens[j]);
+            }
+            break;
+        }
+    }
+    for (a, &len) in alloc.iter_mut().zip(lens) {
+        *a = (*a).max(floor.min(len));
+    }
+    alloc
+}
+
+/// Cut `body` to about `max` bytes at a line boundary. Returns the kept text plus
+/// `(shown_lines, total_lines)` when something was dropped.
+pub(crate) fn clip_lines(body: &str, max: usize) -> (String, Option<(usize, usize)>) {
+    if body.len() <= max {
+        return (body.to_string(), None);
+    }
+    let total = body.lines().count();
+    let mut out = String::new();
+    let mut shown = 0usize;
+    for line in body.lines() {
+        if out.len() + line.len() + 1 > max {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        shown += 1;
+    }
+    (out, Some((shown, total)))
+}
+
+/// Fair assembly of `(header, body)` sections under `total` bytes (see [`water_fill_budgets`]):
+/// every section keeps all it needs up to its fair share and none is dropped. A section that is
+/// still too long is clipped at a line boundary and followed by `notice(index, shown, total_lines)`.
+/// Returns the text and the indices of the clipped sections.
+pub(crate) fn assemble_fair(
+    parts: &[(String, String)],
+    total: usize,
+    notice: &dyn Fn(usize, usize, usize) -> String,
+) -> (String, Vec<usize>) {
+    let lens: Vec<usize> = parts.iter().map(|(h, b)| h.len() + b.len() + 1).collect();
+    let mut allocs = water_fill_budgets(&lens, total, 600);
+    let n_cut = (0..parts.len()).filter(|&i| lens[i] > allocs[i]).count();
+    if n_cut > 0 {
+        // Leave room for the per-section notices and the caller's one-line summary.
+        allocs = water_fill_budgets(&lens, total.saturating_sub(120 * n_cut + 160), 600);
+    }
+    let mut out = String::new();
+    let mut clipped = Vec::new();
+    for (i, (header, body)) in parts.iter().enumerate() {
+        out.push_str(header);
+        let avail = allocs[i].saturating_sub(header.len());
+        if lens[i] <= allocs[i] {
+            out.push_str(body);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        let (kept, info) = clip_lines(body, avail);
+        out.push_str(&kept);
+        if let Some((shown, all)) = info {
+            out.push_str(&notice(i, shown, all));
+            clipped.push(i);
+        }
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    (out, clipped)
+}
+
+/// True when a section's own text already says it was cut short (`…[N more …]` style markers).
+pub(crate) fn looks_truncated(body: &str) -> bool {
+    body.lines().any(|l| l.starts_with("…["))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read-only access outside the workspace
+// ---------------------------------------------------------------------------------------------
+
+static EXTRA_READ_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Allow read-only `search` / `view` under `raw` (the CLI's `--allow-dir`). Env vars and `~` expand.
+#[allow(dead_code)]
+pub fn add_read_dir(raw: &str) -> Result<(), String> {
+    let expanded = expand_user_path(raw);
+    let p = std::fs::canonicalize(&expanded).map_err(|e| format!("--allow-dir `{raw}`: {e}"))?;
+    let p = strip_verbatim(p);
+    let mut g = EXTRA_READ_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.contains(&p) {
+        g.push(p);
+    }
+    Ok(())
+}
+
+/// Directories that read-only tools may enter besides the workspace: `VX_READ_DIRS` (a PATH-style
+/// list) plus any `--allow-dir`.
+pub(crate) fn read_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = EXTRA_READ_DIRS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(v) = std::env::var_os("VX_READ_DIRS") {
+        for d in std::env::split_paths(&v).filter(|d| !d.as_os_str().is_empty()) {
+            let d = std::fs::canonicalize(&d).map(strip_verbatim).unwrap_or(d);
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+/// Expand a leading `~`, `$VAR` / `${VAR}` and (Windows) `%VAR%` in a user-supplied path.
+/// Unknown variables are left as typed.
+pub(crate) fn expand_user_path(raw: &str) -> String {
+    let s = raw.trim().trim_matches('"').trim_matches('\'');
+    if !s.contains(['$', '%']) && !s.starts_with('~') {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = s;
+    if let Some(tail) = s.strip_prefix('~') {
+        if tail.is_empty() || tail.starts_with(['/', '\\']) {
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+            if let Some(h) = home {
+                out.push_str(&h.to_string_lossy());
+                rest = tail;
+            }
+        }
+    }
+    let cs: Vec<char> = rest.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        let var_end = |from: usize, close: char| cs[from..].iter().position(|&x| x == close).map(|p| from + p);
+        let sub = |name: &str| std::env::var(name).ok().filter(|_| !name.is_empty());
+        if c == '$' && cs.get(i + 1) == Some(&'{') {
+            if let Some(end) = var_end(i + 2, '}') {
+                let name: String = cs[i + 2..end].iter().collect();
+                if let Some(v) = sub(&name) {
+                    out.push_str(&v);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        } else if c == '$' {
+            let mut end = i + 1;
+            while end < cs.len() && (cs[end].is_ascii_alphanumeric() || cs[end] == '_') {
+                end += 1;
+            }
+            let name: String = cs[i + 1..end].iter().collect();
+            if let Some(v) = sub(&name) {
+                out.push_str(&v);
+                i = end;
+                continue;
+            }
+        } else if c == '%' && cfg!(windows) {
+            if let Some(end) = var_end(i + 1, '%') {
+                let name: String = cs[i + 1..end].iter().collect();
+                if let Some(v) = sub(&name) {
+                    out.push_str(&v);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Case-insensitive "is `p` equal to or under `root`" on slash-normalized paths.
+pub(crate) fn path_within(root: &Path, p: &Path) -> bool {
+    let (r, f) = (norm_slashes(root), norm_slashes(p));
+    f.eq_ignore_ascii_case(&r)
+        || (f.len() > r.len() && f.is_char_boundary(r.len()) && f[..r.len()].eq_ignore_ascii_case(&r) && f.as_bytes()[r.len()] == b'/')
+}
+
+/// Read-only external path resolution. `Ok(None)`: not an external path (relative, or inside the
+/// workspace), so the normal workspace-bound resolution applies. `Ok(Some(path))`: an existing
+/// absolute path outside the workspace that this call may read (`allow_outside`, or inside a
+/// `VX_READ_DIRS` / `--allow-dir` directory). Otherwise an actionable error. Relative `..` paths are
+/// never handled here: they keep failing in [`resolve`].
+pub(crate) fn external_read_target(ws: &Path, raw: &str, allow_outside: bool) -> Result<Option<PathBuf>, String> {
+    let expanded = expand_user_path(raw).replace('\\', "/");
+    if expanded.is_empty() || !Path::new(&expanded).is_absolute() {
+        return Ok(None);
+    }
+    // Reject traversal components even in absolute spellings.
+    if Path::new(&expanded).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("path traversal is not allowed".into());
+    }
+    let p = Path::new(&expanded);
+    if path_within(ws, p) {
+        return Ok(None);
+    }
+    let outside = || {
+        format!(
+            "path `{raw}` is outside the workspace (`{}`); pass `allow_outside: true` (or set `VX_READ_DIRS` / `--allow-dir`) for read-only access",
+            norm_slashes(ws)
+        )
+    };
+    let Ok(canon) = std::fs::canonicalize(p).map(strip_verbatim) else {
+        let dirs = read_dirs();
+        return if allow_outside || dirs.iter().any(|d| path_within(d, p)) {
+            Err(format!("path `{raw}` not found"))
+        } else {
+            Err(outside())
+        };
+    };
+    if path_within(ws, &canon) {
+        return Ok(None);
+    }
+    if allow_outside || read_dirs().iter().any(|d| path_within(d, &canon)) {
+        Ok(Some(canon))
+    } else {
+        Err(outside())
+    }
+}
+
+/// The one-line note that marks output read from outside the workspace.
+pub(crate) fn external_note(p: &Path) -> String {
+    format!("(external read-only: {})", norm_slashes(p))
+}
+
+pub(crate) fn is_external_note(n: &str) -> bool {
+    n.starts_with("(external read-only:")
+}

@@ -467,7 +467,8 @@ fn ast_builtin_search_rewrite_and_ignore() {
         "fn f() {\n    let v = baz(2, 1);\n    baz(bar(4), 3);\n}\n"
     );
     assert_eq!(std::fs::read_to_string(ws.join("gen/b.rs")).unwrap(), "fn g() { foo(9, 9); }\n");
-    assert_eq!(edit::ast(&ws, "nothing_here($A)", Some("go"), None, None, false, None).unwrap(), "No matches.");
+    let none = edit::ast(&ws, "nothing_here($A)", Some("go"), None, None, false, None).unwrap();
+    assert!(none.starts_with("No matches (scanned 0 file(s)"), "{none}");
 }
 
 #[test]
@@ -2000,4 +2001,609 @@ fn check_enclosing_symbol_context_and_job_list_cancel() {
     // Job list works when idle.
     let list = run_op(&ws, "check", &json!({"action": "list"})).unwrap();
     assert!(list.contains("No active background check jobs") || list.contains("Active background"), "{list}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workstream 1: fair (water-filling) output budgets
+// ---------------------------------------------------------------------------------------------
+
+fn bulk_ws(name: &str) -> PathBuf {
+    let ws = tmp(name);
+    // Two big source files full of `needle` hits, a tiny one, and enough small files for a large map.
+    for f in ["big_a.rs", "big_b.rs"] {
+        let mut s = String::new();
+        for i in 0..600 {
+            s.push_str(&format!("// needle line {i} {}\n", "x".repeat(70)));
+        }
+        std::fs::write(ws.join(f), s).unwrap();
+    }
+    std::fs::write(ws.join("tiny.rs"), "fn tiny_marker() {}\n").unwrap();
+    // Enough hits that a `needle` search is larger than the whole budget on its own.
+    for f in 0..10 {
+        let s: String = (0..60).map(|i| format!("// needle {f}-{i} {}\n", "q".repeat(70))).collect();
+        std::fs::write(ws.join(format!("hits_{f}.rs")), s).unwrap();
+    }
+    for i in 0..60 {
+        std::fs::write(ws.join(format!("mod_{i}.rs")), format!("pub fn helper_{i}() {{}}\npub struct Thing{i};\n")).unwrap();
+    }
+    ws
+}
+
+#[test]
+fn water_fill_is_max_min_fair_and_order_independent() {
+    use super::util::water_fill_budgets as wf;
+    assert_eq!(wf(&[10, 100_000, 100_000], 1000, 600), vec![10, 495, 495]);
+    assert_eq!(wf(&[100_000, 10, 100_000], 1000, 600), vec![495, 10, 495]);
+    assert_eq!(wf(&[100_000, 100_000, 10], 1000, 600), vec![495, 495, 10]);
+    assert!(wf(&[100_000; 4], 1000, 600).iter().all(|&b| b == 250), "equal shares when all are big");
+    assert_eq!(wf(&[5, 5], 1000, 600), vec![5, 5]);
+    assert!(wf(&[], 10, 5).is_empty());
+    let mixed = wf(&[900, 50, 3000, 700], 2000, 600);
+    assert!(mixed.iter().sum::<usize>() <= 2000 && mixed[1] == 50, "{mixed:?}");
+    // Nobody is starved below the fair floor, however large an earlier item is.
+    assert!(wf(&[1_000_000, 1_000_000, 800], 3000, 600).iter().all(|&b| b >= 800.min(1000)), "floor");
+}
+
+#[test]
+fn explore_shares_budget_fairly_names_cut_steps_and_never_drops_any() {
+    let ws = bulk_ws("explore-fair");
+    let total = super::util::output_budget();
+    let steps = json!([
+        {"op": "map"},
+        {"op": "search", "query": "needle", "limit": 400},
+        {"op": "view", "path": "big_b.rs"},
+        {"op": "view", "path": "tiny.rs"}
+    ]);
+    let out = run_op(&ws, "explore", &json!({ "steps": steps })).unwrap();
+    for n in ["=== step 1 (map) ===", "=== step 2 (search) ===", "=== step 3 (view) ===", "=== step 4 (view) ==="] {
+        assert!(out.contains(n), "{n} missing:\n{out}");
+    }
+    assert!(out.contains("fn tiny_marker() {}"), "the small step keeps all of its output");
+    assert!(out.len() < total + 1000, "assembled output stays within the budget: {} vs {total}", out.len());
+    let banner = out.lines().find(|l| l.starts_with("⚠ explore budget cut:")).expect("truncation summary");
+    assert!(banner.contains("step 2 (search)") && banner.contains("step 3 (view)"), "{banner}");
+    assert!(!banner.contains("step 4"), "the small step was not cut: {banner}");
+    assert!(out.contains("truncated: showed") || out.contains("…[+"), "per-step notice with counts:\n{out}");
+
+    // A big `map` ahead of a search must not starve it (map output stays bounded, search keeps the rest).
+    let two = run_op(&ws, "explore", &json!({"steps": [{"op": "map"}, {"op": "search", "query": "needle", "limit": 400}]})).unwrap();
+    let at = two.find("=== step 2 (search) ===").unwrap();
+    assert!(two.len() - at > total / 2, "search got {} of {total}", two.len() - at);
+    // Order never matters: the tiny step is complete whether it comes first or last.
+    for steps in [
+        json!([{"op": "view", "path": "tiny.rs"}, {"op": "search", "query": "needle", "limit": 400}]),
+        json!([{"op": "search", "query": "needle", "limit": 400}, {"op": "view", "path": "tiny.rs"}]),
+    ] {
+        let o = run_op(&ws, "explore", &json!({ "steps": steps })).unwrap();
+        assert!(o.contains("fn tiny_marker() {}") && o.contains("explore budget cut: step"), "{o}");
+    }
+}
+
+#[test]
+fn explore_runs_map_as_a_real_step_and_refuses_mutating_git() {
+    let ws = tmp("explore-git");
+    std::fs::write(ws.join("a.rs"), "fn alpha() {}\n").unwrap();
+    let out = run_op(&ws, "explore", &json!({"steps": [{"op": "map", "query": "alpha"}, {"op": "git", "action": "stash", "subcommand": "push"}]})).unwrap();
+    assert!(out.contains("a.rs"), "{out}");
+    assert!(out.contains("explore only allows read-only git ops"), "{out}");
+}
+
+#[test]
+fn search_many_donates_an_empty_querys_slice_to_the_heavy_one() {
+    let ws = tmp("sm-fair");
+    for f in 0..30 {
+        let mut s = String::new();
+        for i in 0..40 {
+            s.push_str(&format!("// needle {f}-{i} {}\n", "y".repeat(80)));
+        }
+        std::fs::write(ws.join(format!("f{f}.rs")), s).unwrap();
+    }
+    let total = super::util::output_budget();
+    let heavy = SearchOpts { limit: 500, ..Default::default() };
+    for queries in [
+        vec![("zzz_no_such_token".to_string(), SearchOpts::default()), ("needle".to_string(), heavy.clone())],
+        vec![("needle".to_string(), heavy.clone()), ("zzz_no_such_token".to_string(), SearchOpts::default())],
+    ] {
+        let out = search_many(&ws, &queries).unwrap();
+        assert!(out.contains("=== query: zzz_no_such_token ===") && out.contains("No matches found."), "{out}");
+        assert!(out.len() > total * 3 / 4, "the heavy query got {} of {total}", out.len());
+        assert!(out.contains("⚠ search budget cut: query"), "{}", &out[out.len().saturating_sub(300)..]);
+    }
+}
+
+#[test]
+fn view_many_water_fills_a_tiny_file_next_to_a_big_one() {
+    let ws = tmp("vm-fair");
+    let big: String = (0..700).map(|i| format!("let value_{i} = compute({i}); // {}\n", "z".repeat(40))).collect();
+    std::fs::write(ws.join("big.rs"), &big).unwrap();
+    std::fs::write(ws.join("tiny.rs"), "fn tiny_marker() {}\n").unwrap();
+    let total = super::util::output_budget();
+    for specs in [vec!["big.rs".to_string(), "tiny.rs".to_string()], vec!["tiny.rs".to_string(), "big.rs".to_string()]] {
+        let out = view_many(&ws, &specs, None).unwrap();
+        assert!(out.contains("fn tiny_marker() {}"), "{out}");
+        // Before water-filling the big file was cut at total/2; now it gets everything the tiny one leaves.
+        assert!(out.len() > total * 3 / 4 && out.len() <= total + 400, "{} of {total}", out.len());
+        assert!(out.contains("continue with big.rs:"), "exact continuation hint");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workstream 2: read-only access outside the workspace
+// ---------------------------------------------------------------------------------------------
+
+fn s_of(p: &std::path::Path) -> String {
+    p.to_string_lossy().to_string()
+}
+
+#[test]
+fn external_read_only_view_and_search_with_allow_outside() {
+    let ws = tmp("ext-ws");
+    let ext = tmp("ext-dir");
+    std::fs::create_dir_all(ext.join("sub")).unwrap();
+    std::fs::write(ext.join("sub/notes.txt"), "alpha\nneedle here\nomega\n").unwrap();
+    std::fs::write(ext.join("lib.rs"), "pub fn ext_fn() -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    a + b + c\n}\n").unwrap();
+    std::fs::write(ws.join("a.rs"), "fn a() {}\n").unwrap();
+    let file = s_of(&ext.join("sub/notes.txt"));
+    let lib = s_of(&ext.join("lib.rs"));
+
+    // Denied by default, with an actionable message (not the old misleading "path not found").
+    for e in [
+        run_op(&ws, "view", &json!({ "path": file })).unwrap_err(),
+        run_op(&ws, "search", &json!({ "query": "needle", "path": s_of(&ext) })).unwrap_err(),
+    ] {
+        assert!(e.contains("is outside the workspace") && e.contains("allow_outside: true") && e.contains("VX_READ_DIRS"), "{e}");
+        assert!(!e.contains("not found"), "{e}");
+    }
+
+    // view: whole file, range, symbol, fold and outline specs; no `@rN` binding for foreign files.
+    let v = run_op(&ws, "view", &json!({ "path": file, "allow_outside": true })).unwrap();
+    assert!(v.starts_with("(external read-only:") && v.contains("needle here"), "{v}");
+    assert!(!v.contains("@r"), "{v}");
+    let v = run_op(&ws, "view", &json!({ "path": file, "target": "2..2", "external": true })).unwrap();
+    assert!(v.contains("needle here") && !v.contains("alpha"), "{v}");
+    let v = run_op(&ws, "view", &json!({ "path": lib, "target": "ext_fn", "allow_outside": true })).unwrap();
+    assert!(v.contains("a + b + c"), "{v}");
+    let v = run_op(&ws, "view", &json!({ "path": lib, "fold": true, "allow_outside": true })).unwrap();
+    assert!(v.contains("pub fn ext_fn() -> i32 {") && !v.contains("let b = 2"), "{v}");
+    let v = run_op(&ws, "view", &json!({ "specs": [format!("{lib}?outline"), format!("{file}:1..1")], "allow_outside": true })).unwrap();
+    assert!(v.contains("ext_fn") && v.contains("alpha"), "{v}");
+    let o = run_op(&ws, "outline", &json!({ "path": lib, "allow_outside": true })).unwrap();
+    assert!(o.contains("ext_fn"), "{o}");
+
+    // search: a directory (hits relative to it, context read from that root) and a single file.
+    let s = run_op(&ws, "search", &json!({ "query": "needle", "path": s_of(&ext), "allow_outside": true })).unwrap();
+    assert!(s.contains("(external read-only:") && s.contains("# sub/notes.txt") && s.contains("needle here"), "{s}");
+    assert!(s.contains("omega"), "context lines are read from the external root: {s}");
+    assert!(!s.contains("@r"), "{s}");
+    let s = run_op(&ws, "search", &json!({ "query": "needle", "path": file, "allow_outside": true })).unwrap();
+    assert!(s.contains("needle here"), "{s}");
+    let s = run_op(&ws, "search", &json!({ "query": "needle", "path": s_of(&ext), "allow_outside": true, "files_only": true })).unwrap();
+    assert!(s.contains("sub/notes.txt (1 hit)"), "{s}");
+    let (hits, searched) = builtin_search(&ext, "needle", &[], &[], &SearchOpts::default()).unwrap();
+    assert_eq!((hits.len(), searched), (1, 2));
+    assert_eq!(hits[0].0, "sub/notes.txt");
+
+    // Batched forms honor it too.
+    let e = run_op(&ws, "explore", &json!({"steps": [{"op": "view", "path": file, "allow_outside": true}, {"op": "search", "query": "needle", "path": s_of(&ext), "external": true}]})).unwrap();
+    assert!(e.contains("needle here") && e.matches("(external read-only:").count() == 2, "{e}");
+    let q = run_op(&ws, "search", &json!({"queries": [{"query": "needle", "path": s_of(&ext), "allow_outside": true}, "fn a"]})).unwrap();
+    assert!(q.contains("needle here") && q.contains("a.rs"), "{q}");
+
+    // `..` stays forbidden everywhere, with or without the flag.
+    for op in ["view", "search"] {
+        let args = if op == "view" { json!({"path": "../nope.txt", "allow_outside": true}) } else { json!({"query": "x", "path": "../nope", "allow_outside": true}) };
+        let e = run_op(&ws, op, &args).unwrap_err();
+        assert!(e.contains("traversal"), "{op}: {e}");
+    }
+    // A path that does not exist is still just "not found".
+    let e = run_op(&ws, "view", &json!({"path": s_of(&ext.join("missing.txt")), "allow_outside": true})).unwrap_err();
+    assert!(e.contains("not found"), "{e}");
+}
+
+#[test]
+fn external_paths_never_enable_writes() {
+    let ws = tmp("ext-w-ws");
+    let ext = tmp("ext-w-dir");
+    let target = ext.join("keep.rs");
+    let body = "pub fn keep() -> i32 {\n    1\n}\n";
+    std::fs::write(&target, body).unwrap();
+    let t = s_of(&target);
+    let outcomes = [
+        run_op(&ws, "edit", &json!({"path": t, "start": "2", "new_text": "    2", "allow_outside": true})),
+        run_op(&ws, "replace", &json!({"old": "1", "new": "2", "path": t, "allow_outside": true})),
+        run_op(&ws, "symbol", &json!({"path": t, "symbol": "keep", "mode": "delete", "allow_outside": true})),
+        run_op(&ws, "ast", &json!({"pattern": "keep()", "rewrite": "gone()", "path": t, "allow_outside": true})),
+        run_op(&ws, "apply", &json!({"patch": format!("*** Begin Patch\n*** Update File: {t}\n@@ 2\n+    9\n*** End Patch\n"), "allow_outside": true})),
+        run_op(&ws, "create", &json!({"path": s_of(&ext.join("new.rs")), "content": "x", "allow_outside": true})),
+    ];
+    for (i, o) in outcomes.iter().enumerate() {
+        assert!(o.is_err(), "write op #{i} must be refused outside the workspace: {o:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), body);
+    assert!(!ext.join("new.rs").exists());
+}
+
+#[test]
+fn vx_read_dirs_and_path_expansion() {
+    let ws = tmp("rd-ws");
+    let ext = tmp("rd-ext");
+    std::fs::write(ext.join("x.txt"), "needle env\n").unwrap();
+    let file = s_of(&ext.join("x.txt"));
+    std::env::set_var("VX_TEST_EXT_DIR", &ext);
+    // Configured read dir: no per-call flag needed; anything else is still denied.
+    std::env::set_var("VX_READ_DIRS", std::env::join_paths([&ext]).unwrap());
+    let v = run_op(&ws, "view", &json!({ "path": file })).unwrap();
+    assert!(v.contains("needle env") && v.contains("(external read-only:"), "{v}");
+    let s = run_op(&ws, "search", &json!({ "query": "needle", "path": s_of(&ext) })).unwrap();
+    assert!(s.contains("needle env"), "{s}");
+    let other = tmp("rd-other");
+    std::fs::write(other.join("y.txt"), "nope\n").unwrap();
+    assert!(run_op(&ws, "view", &json!({ "path": s_of(&other.join("y.txt")) })).is_err());
+    // Environment variables expand in `path`.
+    let mut forms = vec!["$VX_TEST_EXT_DIR/x.txt".to_string(), "${VX_TEST_EXT_DIR}/x.txt".to_string()];
+    if cfg!(windows) {
+        forms.push("%VX_TEST_EXT_DIR%/x.txt".to_string());
+    }
+    for p in forms {
+        let v = run_op(&ws, "view", &json!({ "path": p })).unwrap();
+        assert!(v.contains("needle env"), "{p}: {v}");
+    }
+    std::env::remove_var("VX_READ_DIRS");
+    assert!(run_op(&ws, "view", &json!({ "path": file })).is_err(), "denied again once the read dir is gone");
+    assert!(run_op(&ws, "view", &json!({ "path": "${VX_TEST_EXT_DIR}/x.txt", "allow_outside": true })).is_ok());
+    // `--allow-dir` registers the same kind of root.
+    let dir2 = tmp("rd-cli");
+    std::fs::write(dir2.join("z.txt"), "needle cli\n").unwrap();
+    super::util::add_read_dir(&s_of(&dir2)).unwrap();
+    assert!(run_op(&ws, "view", &json!({ "path": s_of(&dir2.join("z.txt")) })).unwrap().contains("needle cli"));
+    // `~` expands to the home directory.
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let e = super::util::expand_user_path("~/sub/f.txt");
+        assert!(e.starts_with(&*home.to_string_lossy()) && e.ends_with("/sub/f.txt"), "{e}");
+    }
+    assert_eq!(super::util::expand_user_path("$VX_NO_SUCH_VAR_9/x"), "$VX_NO_SUCH_VAR_9/x");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workstream 4: check
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn check_hints_for_cargo_test_filters_and_unlocated_fatal_errors() {
+    use super::check::cmd_hint;
+    let raw = "error: unexpected argument 'b' found\n\nUsage: cargo test [OPTIONS] [TESTNAME] [-- [ARGS]...]\n\nFor more information, try '--help'.\n";
+    let h = cmd_hint("cargo test a b", raw).unwrap();
+    assert!(h.contains("only one positional filter") && h.contains("cargo test -- filter1 filter2"), "{h}");
+    assert!(cmd_hint("cargo build a b", raw).is_none() && cmd_hint("cargo test a", "all good").is_none());
+    // The fatal unlocated error survives parsing; cargo's wrapper lines do not.
+    let d = parse_diags(&format!("{raw}error: could not compile `x` due to 1 previous error\n"), "");
+    assert_eq!(d.len(), 1, "{}", d.len());
+    let linker = "error: linking with `link.exe` failed: exit code: 1181\n  |\n  = note: LINK : fatal error LNK1181\n\nerror: could not compile `app` (bin \"app\") due to 1 previous error\n";
+    assert_eq!(parse_diags(linker, "").len(), 1);
+    // ...next to located diagnostics.
+    let both = format!("error[E0308]: mismatched types\n --> a.rs:2:18\n  |\n2 |     let x: i32 = \"bad\";\n  |                  ^^^^^ expected `i32`\n\n{linker}");
+    assert_eq!(parse_diags(&both, "").len(), 2);
+
+    // End to end: the report keeps the real cause and says how to fix the command.
+    let ws = tmp("check-hint");
+    std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"hintpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let r = check(&ws, Some("cargo test one two"), 120, CheckOpts::default()).unwrap();
+    assert!(r.contains("unexpected argument") && r.contains("accepts only one positional filter"), "{r}");
+}
+
+#[test]
+fn test_summary_understands_node_vitest_and_jest() {
+    assert_eq!(test_summary("# tests 5\n# pass 4\n# fail 1\n# skipped 0\n# todo 0\n").as_deref(), Some("4 passed, 1 failed"));
+    assert_eq!(test_summary("ℹ tests 4\nℹ pass 3\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\n").as_deref(), Some("3 passed, 0 failed, 1 ignored"));
+    assert_eq!(test_summary("# pass 0\n# fail 0\n").as_deref(), Some("0 tests ran ⚠ (check the test name/filter)"));
+    assert_eq!(test_summary(" Test Files  1 passed (1)\n      Tests  1 failed | 4 passed (5)\n").as_deref(), Some("4 passed, 1 failed"));
+    assert_eq!(test_summary("      Tests  3 passed (3)\n").as_deref(), Some("3 passed, 0 failed"));
+    assert_eq!(test_summary("Test Suites: 1 failed, 1 total\nTests:       1 failed, 4 passed, 5 total\n").as_deref(), Some("4 passed, 1 failed"));
+    assert_eq!(test_summary("test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured\n").as_deref(), Some("3 passed, 0 failed, 1 ignored"));
+    assert!(test_summary("nothing to see").is_none());
+}
+
+#[test]
+fn test_paths_include_singular_test_directories() {
+    assert!(super::symbols::is_test_path("pkg/test/helper.js") && super::symbols::is_test_path("pkg/tests/helper.js"));
+    assert!(!super::symbols::is_test_path("pkg/latest/helper.js"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workstream 5: git
+// ---------------------------------------------------------------------------------------------
+
+fn git_repo(name: &str) -> PathBuf {
+    let ws = tmp(name);
+    git_in(&ws, &["init", "-q"]);
+    git_in(&ws, &["config", "user.name", "Test"]);
+    git_in(&ws, &["config", "user.email", "test@example.com"]);
+    git_in(&ws, &["config", "core.autocrlf", "false"]);
+    git_in(&ws, &["config", "commit.gpgsign", "false"]);
+    ws
+}
+
+fn git_in(ws: &std::path::Path, args: &[&str]) -> String {
+    let mut c = super::util::command("git");
+    c.current_dir(ws).args(args);
+    let o = super::util::run_capture(c, std::time::Duration::from_secs(20)).unwrap();
+    assert_eq!(o.code, 0, "git {args:?} failed: {}", o.stderr);
+    o.stdout
+}
+
+const ALPHA: &str = "fn alpha() -> i32 {\n    1\n}\n\nfn beta() -> i32 {\n    2\n}\n";
+
+#[test]
+fn git_diff_stat_show_ranges_deleted_files_binary_and_mode_changes() {
+    let ws = git_repo("git-more");
+    std::fs::write(ws.join("a.rs"), ALPHA).unwrap();
+    std::fs::write(ws.join("gone.rs"), "fn gone() {}\n").unwrap();
+    std::fs::write(ws.join("img.bin"), [0u8, 1, 2, 3, 0, 255]).unwrap();
+    std::fs::write(ws.join("run.sh"), "echo hi\n").unwrap();
+    git_in(&ws, &["add", "."]);
+    git_in(&ws, &["commit", "-qm", "init files"]);
+    std::fs::write(ws.join("a.rs"), ALPHA.replace("    1\n", "    10\n")).unwrap();
+    git_in(&ws, &["commit", "-qam", "tweak alpha"]);
+    git_in(&ws, &["rm", "-q", "gone.rs"]);
+    git_in(&ws, &["commit", "-qm", "remove gone"]);
+
+    // diff --stat: compact, no anchored lines.
+    std::fs::write(ws.join("a.rs"), ALPHA.replace("    1\n", "    11\n")).unwrap();
+    let stat = run_op(&ws, "git", &json!({"action": "diff", "stat": true})).unwrap();
+    assert!(stat.contains("a.rs") && stat.contains("1 file changed") && !stat.contains("@r") && !stat.contains("|+"), "{stat}");
+    git_in(&ws, &["checkout", "--", "a.rs"]);
+
+    // show: header + patch, stat, path filter, explicit ref (and the `ref`/`rev` aliases).
+    let show = run_op(&ws, "git", &json!({"action": "show"})).unwrap();
+    assert!(show.contains("remove gone") && show.contains("D gone.rs"), "{show}");
+    let show = run_op(&ws, "git", &json!({"action": "show", "ref": "HEAD~1", "stat": true})).unwrap();
+    assert!(show.contains("tweak alpha") && show.contains("a.rs |"), "{show}");
+    let show = run_op(&ws, "git", &json!({"action": "show", "rev": "HEAD~1", "path": "a.rs"})).unwrap();
+    assert!(show.contains("+    10") || show.contains(":+    10"), "{show}");
+    assert!(run_op(&ws, "git", &json!({"action": "show", "base": "--output=x"})).is_err(), "refs never read as options");
+
+    // A commit range is historical: no working-tree anchors.
+    let range = run_op(&ws, "git", &json!({"action": "diff", "base": "HEAD~2..HEAD~1"})).unwrap();
+    assert!(range.contains("historical") && !range.contains("@r") && range.contains("a.rs"), "{range}");
+
+    // Deleted files still have history.
+    let log = run_op(&ws, "git", &json!({"action": "log", "path": "gone.rs"})).unwrap();
+    assert!(log.contains("remove gone") && log.contains("init files"), "{log}");
+    let d = run_op(&ws, "git", &json!({"action": "diff", "base": "HEAD~1", "path": "gone.rs"})).unwrap();
+    assert!(d.contains("D gone.rs"), "{d}");
+    assert!(run_op(&ws, "git", &json!({"action": "log", "path": "never_existed.rs"})).is_err());
+
+    // Binary and mode-only changes are labelled, not shown as empty diffs.
+    std::fs::write(ws.join("img.bin"), [9u8, 0, 9, 0]).unwrap();
+    git_in(&ws, &["update-index", "--chmod=+x", "run.sh"]);
+    let d = run_op(&ws, "git", &json!({"action": "diff"})).unwrap();
+    assert!(d.contains("img.bin (binary)"), "{d}");
+    let staged = run_op(&ws, "git", &json!({"action": "diff", "staged": true})).unwrap();
+    assert!(staged.contains("run.sh (mode change)"), "{staged}");
+
+    // Aliases: count/n -> limit, op -> subcommand.
+    let one = run_op(&ws, "git", &json!({"action": "log", "count": 1})).unwrap();
+    assert_eq!(one.lines().count(), 1, "{one}");
+    assert!(run_op(&ws, "git", &json!({"action": "stash", "op": "list"})).unwrap().contains("No stashes"));
+}
+
+#[test]
+fn git_stash_list_show_push_pop_drop_and_conflicts() {
+    let ws = git_repo("git-stash");
+    std::fs::write(ws.join("a.rs"), ALPHA).unwrap();
+    git_in(&ws, &["add", "."]);
+    git_in(&ws, &["commit", "-qm", "init"]);
+    let git = |args: Value| run_op(&ws, "git", &args);
+    assert!(git(json!({"action": "stash"})).unwrap().contains("No stashes"));
+
+    std::fs::write(ws.join("a.rs"), ALPHA.replace("    1\n", "    10\n")).unwrap();
+    std::fs::write(ws.join("new.txt"), "untracked\n").unwrap();
+    let push = git(json!({"action": "stash", "subcommand": "push", "message": "wip alpha", "include_untracked": true})).unwrap();
+    assert!(push.contains("Saved") && push.contains("stashed 2 file(s)") && push.contains("a.rs"), "{push}");
+    assert_eq!(std::fs::read_to_string(ws.join("a.rs")).unwrap(), ALPHA, "working tree restored by the stash");
+    assert!(!ws.join("new.txt").exists());
+    let none = git(json!({"action": "stash", "subcommand": "push"})).unwrap();
+    assert!(none.contains("No local changes"), "{none}");
+    let list = git(json!({"action": "stash", "subcommand": "list"})).unwrap();
+    assert!(list.contains("stash@{0}") && list.contains("wip alpha"), "{list}");
+    let show = git(json!({"action": "stash", "subcommand": "show", "target": "0"})).unwrap();
+    assert!(show.contains("stash@{0}") && show.contains("a.rs"), "{show}");
+    assert!(git(json!({"action": "stash", "subcommand": "show", "target": "0; rm -rf"})).is_err());
+
+    let pop = git(json!({"action": "stash", "subcommand": "pop"})).unwrap();
+    assert!(pop.contains("restored") && pop.contains("a.rs") && pop.contains("Dropped"), "{pop}");
+    assert!(std::fs::read_to_string(ws.join("a.rs")).unwrap().contains("10"));
+    assert!(git(json!({"action": "stash"})).unwrap().contains("No stashes"));
+
+    // apply keeps the stash; drop removes it; a conflicting pop is reported as an error.
+    git_in(&ws, &["stash", "push", "-q", "-m", "second"]);
+    let apply = git(json!({"action": "stash", "subcommand": "apply", "target": "stash@{0}"})).unwrap();
+    assert!(apply.contains("apply stash@{0}") && !apply.contains("Dropped"), "{apply}");
+    git_in(&ws, &["checkout", "--", "a.rs"]);
+    std::fs::write(ws.join("a.rs"), ALPHA.replace("    1\n", "    99\n")).unwrap();
+    git_in(&ws, &["commit", "-qam", "conflicting edit"]);
+    let e = git(json!({"action": "stash", "subcommand": "pop"})).unwrap_err();
+    assert!(e.contains("conflicts") && e.contains("CONFLICT"), "{e}");
+    git_in(&ws, &["checkout", "-q", "HEAD", "--", "a.rs"]);
+    let drop = git(json!({"action": "stash", "subcommand": "drop", "target": "0"})).unwrap();
+    assert!(drop.contains("Dropped"), "{drop}");
+    assert!(git(json!({"action": "stash", "subcommand": "wat"})).is_err());
+}
+
+#[test]
+fn git_read_only_gating_and_explore_refusal() {
+    use super::git::is_read_only_git as ro;
+    for (a, s) in [("status", None), ("diff", None), ("blame", None), ("log", None), ("show", None), ("stash", None), ("stash", Some("list")), ("stash", Some("show")), ("stash", Some(" LIST "))] {
+        assert!(ro(a, s), "{a} {s:?}");
+    }
+    for s in ["push", "pop", "apply", "drop", "save", "clear"] {
+        assert!(!ro("stash", Some(s)), "stash {s}");
+    }
+    let ws = git_repo("git-gate");
+    std::fs::write(ws.join("a.rs"), ALPHA).unwrap();
+    git_in(&ws, &["add", "."]);
+    git_in(&ws, &["commit", "-qm", "init"]);
+    std::fs::write(ws.join("a.rs"), ALPHA.replace("    1\n", "    7\n")).unwrap();
+    let out = run_op(&ws, "explore", &json!({"steps": [{"op": "git", "action": "stash", "subcommand": "push"}, {"op": "git", "action": "stash"}, {"op": "git", "action": "diff", "stat": true}]})).unwrap();
+    assert!(out.contains("explore only allows read-only git ops"), "{out}");
+    assert!(out.contains("No stashes") && out.contains("a.rs"), "read-only git steps still run:\n{out}");
+    assert!(git_in(&ws, &["stash", "list"]).trim().is_empty() && git_in(&ws, &["status", "--porcelain"]).contains("a.rs"), "nothing was stashed");
+}
+
+#[test]
+fn git_blame_reports_one_budget_notice_and_a_continuation_hint() {
+    let ws = git_repo("git-blame");
+    let body: String = (0..300).map(|i| format!("let line_{i} = {i}; // padding padding padding\n")).collect();
+    std::fs::write(ws.join("long.rs"), &body).unwrap();
+    git_in(&ws, &["add", "."]);
+    git_in(&ws, &["commit", "-qm", "long file"]);
+    let full = run_op(&ws, "git", &json!({"action": "blame", "path": "long.rs"})).unwrap();
+    assert!(full.contains("showing lines 1..200 of 300") && full.contains("target \"201..300\""), "{full}");
+    let opts = GitOpts { path: Some("long.rs".into()), ..Default::default() };
+    let cut = super::git::git_op_budget(&ws, "blame", &opts, None, 700).unwrap();
+    assert_eq!(cut.matches("budget reached").count(), 1, "{cut}");
+    assert!(cut.contains("continue with target"), "{cut}");
+    let ranged = run_op(&ws, "git", &json!({"action": "blame", "path": "long.rs", "target": "5..8"})).unwrap();
+    assert!(!ranged.contains("showing lines") && !ranged.contains("budget reached"), "{ranged}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workstream 6: search / view / ast / xref / map polish
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn search_marks_clipped_lines_and_accepts_count_aliases() {
+    let ws = tmp("search-clip");
+    let long = format!("let needle = \"{}\";\n", "w".repeat(300));
+    std::fs::write(ws.join("one.rs"), format!("{long}let short_needle = 1;\n")).unwrap();
+    let narrow = run_op(&ws, "search", &json!({"query": "needle"})).unwrap();
+    assert!(narrow.lines().any(|l| l.contains("needle") && l.ends_with('…')), "{narrow}");
+    assert!(narrow.contains("let short_needle = 1;") && !narrow.lines().any(|l| l.contains("short_needle") && l.ends_with('…')), "{narrow}");
+    let many: String = (0..20).map(|_| long.clone()).collect();
+    std::fs::write(ws.join("many.rs"), many).unwrap();
+    let flat = run_op(&ws, "search", &json!({"query": "needle", "path": "many.rs", "count": 15})).unwrap();
+    assert!(flat.lines().filter(|l| l.contains("needle")).all(|l| l.ends_with('…')), "{flat}");
+    let capped = run_op(&ws, "search", &json!({"query": "needle", "path": "many.rs", "max": 3})).unwrap();
+    assert_eq!(capped.lines().filter(|l| l.contains("needle")).count(), 3, "{capped}");
+}
+
+#[test]
+fn view_fold_continuation_keeps_fold_and_long_signatures_still_close() {
+    let ws = tmp("view-fold-cont");
+    let args: String = (1..=10).map(|i| format!("    a{i}: i32,\n")).collect();
+    let src = format!("fn wide_sig(\n{args}) -> i32 {{ // note\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    x + y + z\n}}\n");
+    std::fs::write(ws.join("w.rs"), &src).unwrap();
+    let folded = view_with_opts(&ws, "w.rs", None, None, ViewOpts { fold: true, ..Default::default() }).unwrap();
+    assert!(folded.contains(") -> i32 { … }") && !folded.contains("let y = 2"), "signature spans 12 lines, comment stripped:\n{folded}");
+    let plain: String = (0..40).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    std::fs::write(ws.join("p.rs"), plain).unwrap();
+    let cut = super::view::view_budget(&ws, "p.rs", None, None, 10, 100_000, ViewOpts { fold: true, ..Default::default() }).unwrap();
+    assert!(cut.contains("continue with p.rs:11..40?fold]"), "{cut}");
+    let cut = super::view::view_budget(&ws, "p.rs", None, None, 10, 100_000, ViewOpts::default()).unwrap();
+    assert!(cut.contains("continue with p.rs:11..40]"), "{cut}");
+}
+
+#[test]
+fn ast_zero_matches_report_scan_size_and_flag_incomplete_patterns() {
+    let ws = tmp("ast-warn");
+    std::fs::write(ws.join("a.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+    let bad = edit::ast(&ws, "pub fn $NAME($$$)", Some("rust"), None, None, false, None).unwrap();
+    assert!(bad.starts_with("No matches (scanned 1 file(s) in rust)."), "{bad}");
+    assert!(bad.contains("Warning: pattern `pub fn $NAME($$$)` parsed with incomplete syntax in rust") && bad.contains("`{ $$$ }`") && bad.contains("`kind`"), "{bad}");
+    let fine = edit::ast(&ws, "nothing_here($A)", Some("rust"), None, None, false, None).unwrap();
+    assert!(fine.starts_with("No matches (scanned 1 file(s) in rust).") && !fine.contains("Warning"), "{fine}");
+    let ok = edit::ast(&ws, "fn $NAME() { $$$ }", Some("rust"), None, None, false, None).unwrap();
+    assert!(ok.starts_with("1 match(es)"), "{ok}");
+    assert!(edit::ast(&ws, "x", Some("go"), None, None, false, None).unwrap().contains("scanned 0 file(s)"));
+}
+
+#[test]
+fn xref_receivers_and_path_prefixes_are_not_calls() {
+    let ws = tmp("xref-recv");
+    std::fs::write(
+        ws.join("lib.rs"),
+        "pub struct Obj;\nimpl Obj {\n    pub fn new() -> Obj {\n        Obj\n    }\n    pub fn method(&self) {}\n}\npub fn run(obj: Obj) {\n    obj.method();\n}\npub fn chain(a: Obj) {\n    a.b.c();\n}\npub fn make() {\n    let _o = Obj::new();\n}\n",
+    )
+    .unwrap();
+    let line = |out: &str, n: usize| out.lines().find(|l| l.starts_with(&format!("{n}|"))).map(str::to_string).unwrap_or_default();
+    let refs = |sym: &str| run_op(&ws, "xref", &json!({"symbol": sym, "mode": "refs"})).unwrap();
+    let obj = refs("obj");
+    assert!(!line(&obj, 9).is_empty() && !line(&obj, 9).contains("[CALL"), "receiver is not a call: {obj}");
+    assert!(run_op(&ws, "xref", &json!({"symbol": "obj", "mode": "callers"})).unwrap().starts_with("No callers"));
+    assert!(line(&refs("method"), 9).contains("[CALL"), "{}", refs("method"));
+    // `a.b.c()`: only `c` is the call.
+    assert!(line(&refs("a"), 12).is_empty() || !line(&refs("a"), 12).contains("[CALL"));
+    assert!(line(&refs("c"), 12).contains("[CALL"));
+    // `Obj::new()`: `new` is the call, the type prefix is not.
+    assert!(line(&refs("new"), 15).contains("[CALL"), "{}", refs("new"));
+    assert!(!line(&refs("Obj"), 15).contains("[CALL"), "{}", refs("Obj"));
+}
+
+#[test]
+fn xref_resolves_module_qualified_names_and_reports_truncation_counts() {
+    let ws = tmp("xref-qual");
+    std::fs::create_dir_all(ws.join("src/code_intel")).unwrap();
+    std::fs::write(ws.join("src/code_intel/git.rs"), "pub fn git_op() {}\n").unwrap();
+    std::fs::write(ws.join("src/code_intel/mod.rs"), "mod git;\npub fn hub() {}\n").unwrap();
+    std::fs::write(ws.join("src/other.rs"), "pub fn git_op() {}\n").unwrap();
+    let def = |q: &str| run_op(&ws, "xref", &json!({"symbol": q, "mode": "def"})).unwrap();
+    for q in ["git::git_op", "code_intel::git::git_op", "crate::code_intel::git::git_op"] {
+        let d = def(q);
+        assert!(d.contains("code_intel/git.rs") && !d.contains("other.rs"), "{q}: {d}");
+    }
+    assert!(def("code_intel::hub").contains("code_intel/mod.rs"));
+    assert!(def("git_op").contains("other.rs"), "the bare name still finds both");
+    assert!(def("nope::git_op").starts_with("No definitions"));
+
+    for i in 0..5 {
+        std::fs::write(ws.join(format!("d{i}.rs")), "pub fn dup() {}\n").unwrap();
+    }
+    let d = run_op(&ws, "xref", &json!({"symbol": "dup", "mode": "def", "limit": 2})).unwrap();
+    assert!(d.contains("…[+3 more definition(s) omitted"), "{d}");
+    let mut callers = String::from("pub fn target_fn() {}\n");
+    for i in 0..25 {
+        callers.push_str(&format!("pub fn caller_{i}() {{\n    target_fn();\n}}\n"));
+    }
+    std::fs::write(ws.join("callers.rs"), callers).unwrap();
+    let imp = run_op(&ws, "xref", &json!({"symbol": "target_fn", "mode": "impact"})).unwrap();
+    assert!(imp.contains("Direct callers: 25 production") && imp.contains("…[+5 more caller(s)"), "{imp}");
+}
+
+#[test]
+fn repo_map_lifts_module_hubs_above_their_helpers() {
+    let ws = tmp("map-hub");
+    std::fs::create_dir_all(ws.join("pkg")).unwrap();
+    std::fs::write(ws.join("pkg/alpha.rs"), "pub fn alpha_fn() {}\n").unwrap();
+    std::fs::write(ws.join("pkg/beta.rs"), "pub fn beta_fn() {}\n").unwrap();
+    std::fs::write(ws.join("pkg/mod.rs"), "mod alpha;\nmod beta;\npub fn hub_entry() {}\n").unwrap();
+    let m = run_op(&ws, "map", &json!({})).unwrap();
+    let at = |name: &str| m.find(name).unwrap_or_else(|| panic!("{name} missing:\n{m}"));
+    assert!(at("pkg/mod.rs") < at("pkg/alpha.rs") && at("pkg/mod.rs") < at("pkg/beta.rs"), "{m}");
+    // The budgeted variant is what `explore` calls.
+    let small = super::symbols::repo_map_budget(&ws, None, None, 300).unwrap();
+    assert!(small.len() <= 600 && small.contains("pkg/mod.rs"), "{small}");
+}
+
+#[test]
+fn aliases_cover_release_git_and_search_spellings() {
+    let r = with_aliases(
+        "release",
+        &json!({"command": "verify", "hint": "patch", "notes": "n.md", "files": ["a"], "noTests": true, "skipTests": true, "dryRun": true, "noPush": true}),
+    );
+    assert_eq!(r["action"], "verify");
+    assert_eq!(r["version"], "patch");
+    assert_eq!(r["notes_file"], "n.md");
+    assert_eq!(r["only"], json!(["a"]));
+    assert_eq!(r["skip_tests"], true);
+    assert_eq!(r["dry_run"], true);
+    assert_eq!(r["no_push"], true);
+    // `subcommand` is the stash sub-operation, never an alias of `action`.
+    let g = with_aliases("git", &json!({"action": "stash", "subcommand": "push", "n": 3, "commit": "abc", "op": "pop"}));
+    assert_eq!((g["action"].as_str(), g["subcommand"].as_str(), g["limit"].as_u64(), g["base"].as_str()), (Some("stash"), Some("push"), Some(3), Some("abc")));
+    let g = with_aliases("git", &json!({"command": "log", "max_count": 2, "branch": "main", "op": "list"}));
+    assert_eq!((g["action"].as_str(), g["limit"].as_u64(), g["base"].as_str(), g["subcommand"].as_str()), (Some("log"), Some(2), Some("main"), Some("list")));
+    assert_eq!(with_aliases("search", &json!({"q": "x", "count": 4}))["limit"], 4);
+    assert_eq!(with_aliases("view", &json!({"path": "a", "external": true}))["allow_outside"], true);
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::doc::Doc;
 use super::journal;
 use super::symbols::{enclosing_symbol, lang_for, qualified, symbols, Lang};
-use super::util::{command, output_budget, rel_of, resolve_existing, run_capture};
+use super::util::{command, output_budget, rel_of, resolve_existing, resolve_with_cwd, run_capture};
 use super::view::{resolve_target, use_explicit_hashes};
 
 #[derive(Clone, Debug, Default)]
@@ -19,6 +19,37 @@ pub struct GitOpts {
     pub staged: bool,
     pub stat: bool,
     pub limit: usize,
+    /// `stash` sub-operation: list (default) | show | push | pop | apply | drop.
+    pub subcommand: Option<String>,
+    /// `stash push -m <message>`.
+    pub message: Option<String>,
+    /// `stash push -u`.
+    pub include_untracked: bool,
+}
+
+/// True when `action` (and, for `stash`, its sub-operation) cannot change the repository or the
+/// working tree. Read-only mode, concurrent execution and `explore` only admit these.
+pub fn is_read_only_git(action: &str, sub: Option<&str>) -> bool {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "stash" => matches!(sub.map(|s| s.trim().to_ascii_lowercase()).as_deref(), None | Some("") | Some("list") | Some("show")),
+        _ => true, // status | diff | blame | log | show (unknown actions just error)
+    }
+}
+
+fn run_git_full(ws: &Path, args: &[&str]) -> Result<super::util::RunOut, String> {
+    let mut cmd = command("git");
+    cmd.current_dir(ws).args(["-c", "core.quotepath=off"]).args(args);
+    run_capture(cmd, Duration::from_secs(30)).map_err(|e| format!("git failed to start: {e}"))
+}
+
+/// A ref/revision typed by the caller must never be read by git as an option (`--output=...`).
+fn safe_rev(raw: &str) -> Result<&str, String> {
+    let r = raw.trim();
+    if r.starts_with('-') {
+        Err(format!("invalid ref `{r}` (must not start with `-`)"))
+    } else {
+        Ok(r)
+    }
 }
 
 fn run_git(ws: &Path, args: &[&str]) -> Result<String, String> {
@@ -49,22 +80,38 @@ pub(crate) fn git_op_budget(
 ) -> Result<String, String> {
     let act = action.trim().to_ascii_lowercase();
     let act = if act.is_empty() { "status" } else { act.as_str() };
-    let rel_path = match opts.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => {
-            let (full, _) = resolve_existing(ws, cwd, p, true, true)?;
-            Some(rel_of(ws, &full))
+    for r in [opts.base.as_deref(), opts.target.as_deref()].into_iter().flatten() {
+        if !matches!(r.trim(), "--staged" | "--cached") && act != "blame" {
+            safe_rev(r)?;
         }
+    }
+    let rel_path = match opts.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => match resolve_existing(ws, cwd, p, true, true) {
+            Ok((full, _)) => Some(rel_of(ws, &full)),
+            // History commands may name a file that no longer exists on disk (deleted/renamed).
+            Err(e) if matches!(act, "diff" | "log" | "show") => match resolve_with_cwd(ws, cwd, p) {
+                Ok(full) if !full.exists() => {
+                    let rel = rel_of(ws, &full);
+                    let known = run_git(ws, &["log", "--all", "-n1", "--format=%h", "--", &rel]).is_ok_and(|o| !o.trim().is_empty());
+                    if known { Some(rel) } else { return Err(e) }
+                }
+                _ => return Err(e),
+            },
+            Err(e) => return Err(e),
+        },
         None => None,
     };
     match act {
         "status" => git_status(ws, rel_path.as_deref(), budget),
+        "show" => git_show(ws, rel_path.as_deref(), opts, budget),
+        "stash" => git_stash(ws, rel_path.as_deref(), opts, budget),
         "diff" => git_diff(ws, rel_path.as_deref(), opts, budget),
         "blame" => {
             let rel = rel_path.ok_or_else(|| "git blame requires `path`".to_string())?;
             git_blame(ws, &rel, opts.target.as_deref(), budget)
         }
         "log" => git_log(ws, rel_path.as_deref(), opts, budget),
-        other => Err(format!("unknown git action `{other}` (status|diff|blame|log)")),
+        other => Err(format!("unknown git action `{other}` (status|diff|blame|log|show|stash)")),
     }
 }
 
@@ -130,6 +177,8 @@ struct DiffFile {
     status: char, // 'M', 'A', 'D', 'R'
     hunks: Vec<(usize, Vec<(char, Option<usize>, String)>)>, // (new_start, [(tag, live_line, text)])
     changed_rows0: Vec<usize>,
+    binary: bool,
+    mode_change: bool,
 }
 
 fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
@@ -153,11 +202,17 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
                 status: 'M',
                 hunks: Vec::new(),
                 changed_rows0: Vec::new(),
+                binary: false,
+                mode_change: false,
             });
             continue;
         }
         let Some(f) = cur.as_mut() else { continue };
-        if line.starts_with("new file mode") {
+        if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            f.binary = true;
+        } else if line.starts_with("old mode ") || line.starts_with("new mode ") {
+            f.mode_change = true;
+        } else if line.starts_with("new file mode") {
             f.status = 'A';
         } else if line.starts_with("deleted file mode") {
             f.status = 'D';
@@ -219,27 +274,10 @@ fn changed_symbols_summary(rel: &str, doc: &Doc, changed_rows0: &[usize]) -> Str
     format!(" (in {}{more})", shown.join(", "))
 }
 
-fn git_diff(ws: &Path, rel_path: Option<&str>, opts: &GitOpts, budget: usize) -> Result<String, String> {
-    let mut args: Vec<String> = vec!["diff".into(), "-U3".into(), "--no-color".into()];
-    let base = opts.base.as_deref().map(str::trim).filter(|b| !b.is_empty());
-    if opts.staged || matches!(base, Some("staged" | "--staged" | "--cached")) {
-        args.push("--cached".into());
-    } else if let Some(b) = base {
-        args.push(b.to_string());
-    }
-    if let Some(p) = rel_path {
-        args.push("--".into());
-        args.push(p.to_string());
-    }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let raw = run_git(ws, &arg_refs)?;
-    if raw.trim().is_empty() {
-        return Ok("No diff (working tree matches target).".into());
-    }
-    let files = parse_unified_diff(&raw);
-    if files.is_empty() {
-        return Ok(raw.chars().take(budget).collect());
-    }
+/// Render parsed diff files under `budget`. `anchored`: the new-side line numbers are the live
+/// working-tree lines, so they carry hashes / `@rN` and changed symbols. A historical diff
+/// (`a..b`, `show`, `stash show`) prints `N:` instead, which is never a valid edit anchor.
+fn render_diff_files(ws: &Path, files: &[DiffFile], budget: usize, anchored: bool) -> String {
     let explicit_hashes = use_explicit_hashes(false);
     let mut out = String::new();
     for (idx, f) in files.iter().enumerate() {
@@ -253,11 +291,18 @@ fn git_diff(ws: &Path, rel_path: Option<&str>, opts: &GitOpts, budget: usize) ->
             break;
         }
         let full = ws.join(&f.rel);
-        let doc_opt = std::fs::read_to_string(&full).ok().map(|t| Doc::parse(&t));
+        let doc_opt = if anchored { std::fs::read_to_string(&full).ok().map(|t| Doc::parse(&t)) } else { None };
         let sym_note = doc_opt
             .as_ref()
             .map(|d| changed_symbols_summary(&f.rel, d, &f.changed_rows0))
             .unwrap_or_default();
+        let label = if f.binary {
+            " (binary)"
+        } else if f.hunks.is_empty() && f.mode_change {
+            " (mode change)"
+        } else {
+            ""
+        };
 
         let mut shown_rows: Vec<usize> = Vec::new();
         let mut body = String::new();
@@ -275,6 +320,11 @@ fn git_diff(ws: &Path, rel_path: Option<&str>, opts: &GitOpts, budget: usize) ->
                 let clipped: String = text.chars().take(180).collect();
                 match live_ln {
                     Some(ln) => {
+                        let mark = if *tag == '+' { "+" } else { " " };
+                        if !anchored {
+                            body.push_str(&format!("{ln}:{mark}{clipped}\n"));
+                            continue;
+                        }
                         if *ln >= 1 {
                             shown_rows.push(ln - 1);
                         }
@@ -288,7 +338,6 @@ fn git_diff(ws: &Path, rel_path: Option<&str>, opts: &GitOpts, budget: usize) ->
                         } else {
                             ln.to_string()
                         };
-                        let mark = if *tag == '+' { "+" } else { " " };
                         body.push_str(&format!("{prefix}|{mark}{clipped}\n"));
                     }
                     None => {
@@ -305,9 +354,196 @@ fn git_diff(ws: &Path, rel_path: Option<&str>, opts: &GitOpts, budget: usize) ->
             .and_then(|d| journal::note_shown(&full, d, &shown_rows))
             .map(|r| format!(" @r{r}"))
             .unwrap_or_default();
-        out.push_str(&format!("{} {}{rev_tag}{sym_note}\n{body}", f.status, f.rel));
+        out.push_str(&format!("{} {}{label}{rev_tag}{sym_note}\n{body}", f.status, f.rel));
     }
+    out
+}
+
+/// Cut stat-style output (one line per file) to `budget`, saying how many lines were left out.
+fn clip_stat(raw: &str, budget: usize) -> String {
+    let (mut out, info) = super::util::clip_lines(raw, budget.saturating_sub(64));
+    if let Some((shown, total)) = info {
+        out.push_str(&format!("…[+{} more lines; narrow with `path`]\n", total - shown));
+    }
+    out
+}
+
+fn git_diff(ws: &Path, rel_path: Option<&str>, opts: &GitOpts, budget: usize) -> Result<String, String> {
+    let mut args: Vec<String> = vec!["diff".into(), "--no-color".into()];
+    if opts.stat {
+        args.push("--stat".into());
+    } else {
+        args.push("-U3".into());
+    }
+    let base = opts.base.as_deref().map(str::trim).filter(|b| !b.is_empty());
+    // `a..b` / `a...b` compares two commits: its lines are historical, never the working tree.
+    let historical = base.is_some_and(|b| b.contains(".."));
+    if opts.staged || matches!(base, Some("staged" | "--staged" | "--cached")) {
+        args.push("--cached".into());
+    } else if let Some(b) = base {
+        args.push(b.to_string());
+    }
+    if let Some(p) = rel_path {
+        args.push("--".into());
+        args.push(p.to_string());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let raw = run_git(ws, &arg_refs)?;
+    if raw.trim().is_empty() {
+        return Ok("No diff (working tree matches target).".into());
+    }
+    if opts.stat {
+        return Ok(clip_stat(&raw, budget));
+    }
+    let files = parse_unified_diff(&raw);
+    if files.is_empty() {
+        return Ok(raw.chars().take(budget).collect());
+    }
+    let mut out = String::new();
+    if historical {
+        out.push_str("(commit range: line numbers are historical, not working-tree anchors; `view` the file to edit)\n");
+    }
+    out.push_str(&render_diff_files(ws, &files, budget.saturating_sub(out.len()), !historical));
     Ok(out)
+}
+
+/// `git show`: commit header plus its diffstat (`stat: true`) or patch, optionally limited to `path`.
+fn git_show(ws: &Path, rel_path: Option<&str>, opts: &GitOpts, budget: usize) -> Result<String, String> {
+    let rev = [opts.base.as_deref(), opts.target.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|r| !r.is_empty())
+        .unwrap_or("HEAD");
+    let rev = safe_rev(rev)?;
+    let head = run_git(ws, &["show", "-s", "--no-color", "--format=commit %h  %cs  %an%n%s%n%n%b", rev])?;
+    let mut out = String::new();
+    for line in head.trim_end().lines() {
+        out.push_str(&line.chars().take(200).collect::<String>());
+        out.push('\n');
+    }
+    let mut args: Vec<&str> = vec!["show", "--no-color", "--format=", rev];
+    if opts.stat {
+        args.insert(2, "--stat");
+    } else {
+        args.insert(2, "-U3");
+    }
+    if let Some(p) = rel_path {
+        args.push("--");
+        args.push(p);
+    }
+    let raw = run_git(ws, &args)?;
+    if raw.trim().is_empty() {
+        out.push_str("(no file changes)\n");
+        return Ok(out);
+    }
+    if opts.stat {
+        out.push_str(&clip_stat(&raw, budget.saturating_sub(out.len())));
+        return Ok(out);
+    }
+    let files = parse_unified_diff(&raw);
+    out.push_str(&render_diff_files(ws, &files, budget.saturating_sub(out.len()), false));
+    Ok(out)
+}
+
+/// Normalize a stash ref: `0` / `2` -> `stash@{N}`; `stash@{N}` as is; anything else is refused.
+fn stash_ref(target: Option<&str>) -> Result<String, String> {
+    match target.map(str::trim).filter(|t| !t.is_empty()) {
+        None => Ok("stash@{0}".into()),
+        Some(t) if t.bytes().all(|b| b.is_ascii_digit()) => Ok(format!("stash@{{{t}}}")),
+        Some(t) if t.starts_with("stash@{") && t.ends_with('}') => Ok(t.to_string()),
+        Some(t) => Err(format!("invalid stash ref `{t}` (use `stash@{{N}}` or just N)")),
+    }
+}
+
+fn compact_files(names: &[String]) -> String {
+    let shown: Vec<&str> = names.iter().take(8).map(String::as_str).collect();
+    let more = if names.len() > 8 { format!(" +{} more", names.len() - 8) } else { String::new() };
+    format!("{} file(s): {}{more}", names.len(), shown.join(", "))
+}
+
+/// `git stash`: `list` (default) and `show` are read-only; `push` / `pop` / `apply` / `drop` change
+/// the working tree or the stash list and are refused wherever read-only access is required.
+fn git_stash(ws: &Path, rel_path: Option<&str>, opts: &GitOpts, budget: usize) -> Result<String, String> {
+    let sub = opts.subcommand.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| "list".into());
+    match sub.as_str() {
+        "list" => {
+            let limit = if opts.limit == 0 { 15 } else { opts.limit.clamp(1, 100) };
+            let raw = run_git(ws, &["stash", "list", "--format=%gd  %cs  %gs"])?;
+            if raw.trim().is_empty() {
+                return Ok("No stashes.\n".into());
+            }
+            let total = raw.lines().count();
+            let mut out: String = raw.lines().take(limit).map(|l| format!("{l}\n")).collect();
+            if total > limit {
+                out.push_str(&format!("…[+{} more stashes; raise `limit`]\n", total - limit));
+            }
+            Ok(clip_stat(&out, budget))
+        }
+        "show" => {
+            let r = stash_ref(opts.target.as_deref().or(opts.base.as_deref()))?;
+            let mut out = format!("# {r}\n");
+            if opts.stat {
+                let raw = run_git(ws, &["stash", "show", "--stat", "--no-color", &r])?;
+                out.push_str(&clip_stat(&raw, budget.saturating_sub(out.len())));
+            } else {
+                let raw = run_git(ws, &["stash", "show", "-p", "-U3", "--no-color", &r])?;
+                let files = parse_unified_diff(&raw);
+                out.push_str(&render_diff_files(ws, &files, budget.saturating_sub(out.len()), false));
+            }
+            Ok(out)
+        }
+        "push" | "save" => {
+            let before = run_git(ws, &["status", "--porcelain=v1", if opts.include_untracked { "-uall" } else { "-uno" }])?;
+            let names: Vec<String> = before.lines().filter(|l| l.len() > 3).map(|l| l[3..].trim_matches('"').to_string()).collect();
+            let mut args: Vec<&str> = vec!["stash", "push"];
+            if opts.include_untracked {
+                args.push("-u");
+            }
+            if let Some(m) = opts.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                args.push("-m");
+                args.push(m);
+            }
+            if let Some(p) = rel_path {
+                args.push("--");
+                args.push(p);
+            }
+            let out = run_git_full(ws, &args)?;
+            if out.code != 0 {
+                return Err(format!("git stash push failed: {}", out.stderr.trim().lines().take(4).collect::<Vec<_>>().join("\n")));
+            }
+            let first = out.stdout.lines().next().unwrap_or("").trim();
+            if first.starts_with("No local changes") {
+                return Ok(format!("{first}\n"));
+            }
+            Ok(format!("{first}\nstashed {}\n", compact_files(&names)))
+        }
+        "pop" | "apply" => {
+            let r = stash_ref(opts.target.as_deref())?;
+            let names: Vec<String> = run_git(ws, &["stash", "show", "--name-only", &r])
+                .map(|o| o.lines().map(str::to_string).collect())
+                .unwrap_or_default();
+            let out = run_git_full(ws, &["stash", &sub, &r])?;
+            let all = format!("{}{}", out.stdout, out.stderr);
+            if out.code != 0 || all.contains("CONFLICT") {
+                let detail: String = all.lines().filter(|l| !l.trim().is_empty()).take(12).collect::<Vec<_>>().join("\n");
+                return Err(format!(
+                    "git stash {sub} {r} hit conflicts or errors (stash kept if it did not apply cleanly):\n{detail}\nResolve the files above, then `git stash drop {r}` if it is still listed."
+                ));
+            }
+            let dropped = all.lines().find(|l| l.starts_with("Dropped")).map(|l| format!("\n{}", l.trim())).unwrap_or_default();
+            Ok(format!("{sub} {r}: restored {}{dropped}\n", compact_files(&names)))
+        }
+        "drop" => {
+            let r = stash_ref(opts.target.as_deref())?;
+            let out = run_git_full(ws, &["stash", "drop", &r])?;
+            if out.code != 0 {
+                return Err(format!("git stash drop failed: {}", out.stderr.trim().lines().take(3).collect::<Vec<_>>().join("\n")));
+            }
+            Ok(format!("{}\n", out.stdout.trim()))
+        }
+        other => Err(format!("unknown stash subcommand `{other}` (list|show|push|pop|apply|drop)")),
+    }
 }
 
 fn format_unix_date(secs: i64) -> String {
@@ -332,6 +568,7 @@ fn git_blame(ws: &Path, rel: &str, target: Option<&str>, budget: usize) -> Resul
     if doc.lines.is_empty() {
         return Ok(format!("# {rel} (empty)\n"));
     }
+    let defaulted = target.map(str::trim).filter(|t| !t.is_empty()).is_none();
     let (a0, b0, label) = match target.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => resolve_target(rel, &doc, t)?,
         None => {
@@ -400,7 +637,9 @@ fn git_blame(ws: &Path, rel: &str, target: Option<&str>, budget: usize) -> Resul
     let explicit_hashes = use_explicit_hashes(false);
     let mut shown_rows: Vec<usize> = Vec::new();
     let mut body = String::new();
-    for (s_ln, e_ln, sha, lines) in &spans {
+    let mut last_shown = 0usize;
+    let mut capped = false;
+    'spans: for (s_ln, e_ln, sha, lines) in &spans {
         let short = if sha.starts_with("0000000") { "uncommitted" } else { &sha[..7.min(sha.len())] };
         let meta = commits.get(sha).map_or_else(
             || String::new(),
@@ -412,15 +651,16 @@ fn git_blame(ws: &Path, rel: &str, target: Option<&str>, budget: usize) -> Resul
             format!("[{s_ln}..{e_ln}] {short}{meta}\n")
         };
         if body.len() + span_hdr.len() + 120 > budget {
-            body.push_str("…[budget reached; narrow `target` range]\n");
+            capped = true;
             break;
         }
         body.push_str(&span_hdr);
         for (ln, code) in lines {
             if body.len() + 140 > budget {
-                body.push_str("…[budget reached; narrow `target` range]\n");
-                break;
+                capped = true;
+                break 'spans;
             }
+            last_shown = *ln;
             if *ln >= 1 {
                 shown_rows.push(ln - 1);
             }
@@ -431,6 +671,13 @@ fn git_blame(ws: &Path, rel: &str, target: Option<&str>, budget: usize) -> Resul
                 body.push_str(&format!("  {ln}|{clipped}\n"));
             }
         }
+    }
+    let n_lines = doc.lines.len();
+    if capped {
+        let from = if last_shown == 0 { a0 + 1 } else { last_shown + 1 };
+        body.push_str(&format!("…[budget reached at line {last_shown}; continue with target \"{from}..{}\"]\n", b0 + 1));
+    } else if defaulted && n_lines > b0 + 1 {
+        body.push_str(&format!("…[showing lines 1..{} of {n_lines}; continue with target \"{}..{n_lines}\"]\n", b0 + 1, b0 + 2));
     }
     let rev_tag = journal::note_shown(&full, &doc, &shown_rows)
         .map(|r| format!(" @r{r}"))

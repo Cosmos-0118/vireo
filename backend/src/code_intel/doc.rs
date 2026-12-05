@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use xxhash_rust::xxh32::xxh32;
 
-use super::util::{missing_path_err, rel_of, resolve, resolve_existing};
+use super::util::{external_note, external_read_target, missing_path_err, rel_of, resolve, resolve_existing};
 
 pub(crate) fn line_hash_u8(s: &str) -> u8 {
     (xxh32(s.trim().as_bytes(), 0) & 0xff) as u8
@@ -158,6 +158,25 @@ pub(crate) fn read_doc_smart(
     let (full, note) = resolve_existing(ws, cwd, path, true, false)?;
     let (f, rel, doc) = load_doc_at(ws, full)?;
     Ok((f, rel, doc, note))
+}
+
+/// [`read_doc_smart`] for read-only callers (`view`): an absolute path outside the workspace may be
+/// read when `allow_outside` is set or it lies in a `VX_READ_DIRS` / `--allow-dir` directory. The
+/// returned note then starts with `(external read-only:`.
+pub(crate) fn read_doc_ext(
+    ws: &Path,
+    path: &str,
+    cwd: Option<&Path>,
+    allow_outside: bool,
+) -> Result<(PathBuf, String, Doc, Option<String>), String> {
+    match external_read_target(ws, path, allow_outside)? {
+        Some(full) => {
+            let note = external_note(&full);
+            let (f, rel, doc) = load_doc_at(ws, full)?;
+            Ok((f, rel, doc, Some(note)))
+        }
+        None => read_doc_smart(ws, path, cwd),
+    }
 }
 
 /// Parse an anchor into `(1-based line, hex hash or "", optional @rN revision)`.

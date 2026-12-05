@@ -285,12 +285,23 @@ fn ast_at(
     };
     let stage_only = dry_run && rewrite.is_some();
     let out = super::astgrep::run(ws, &target, &langs, pattern, rewrite, filters, stage_only)?;
-    if out.matches.is_empty() && !has_filters && lang.is_none_or(|l| l.trim().is_empty()) && cli_available() {
+    if out.matches.is_empty()
+        && !has_filters
+        && lang.is_none_or(|l| l.trim().is_empty())
+        && (!target.is_file() || out.files_scanned == 0)
+        && cli_available()
+    {
         // No hit in the built-in languages; other languages may still match via the CLI.
-        return ast_cli(ws, &rel_of(ws, &target), pattern, lang, rewrite, dry_run);
+        let cli = ast_cli(ws, &rel_of(ws, &target), pattern, lang, rewrite, dry_run)?;
+        if cli.trim() != "No matches." || out.files_scanned == 0 {
+            return Ok(cli);
+        }
     }
     if rewrite.is_some() && !dry_run && !out.rewritten.is_empty() {
         return Ok(rewrite_report(ws, &out.rewritten, out.rewritten.iter().map(|r| r.1).sum()));
+    }
+    if out.matches.is_empty() {
+        return Ok(no_match_report(&out));
     }
     let staged_id = if stage_only && !out.staged_ops.is_empty() {
         Some(super::patch::stage_ops(cwd, out.staged_ops))
@@ -298,6 +309,21 @@ fn ast_at(
         None
     };
     Ok(match_report(&out.matches, stage_only, staged_id.as_deref()))
+}
+
+/// `No matches` with what was searched, and why the pattern itself may be the problem.
+fn no_match_report(out: &super::astgrep::Outcome) -> String {
+    let langs = out.langs_tried.join(", ");
+    let mut s = if out.files_scanned == 0 {
+        format!("No matches (scanned 0 file(s); no {langs} files under that path).")
+    } else {
+        format!("No matches (scanned {} file(s) in {langs}).", out.files_scanned)
+    };
+    for w in &out.pattern_syntax_warnings {
+        s.push('\n');
+        s.push_str(w);
+    }
+    s
 }
 
 fn match_report(matches: &[(String, usize, String)], dry_run: bool, staged_id: Option<&str>) -> String {
@@ -377,7 +403,7 @@ fn ast_cli(
 ) -> Result<String, String> {
     if !cli_available() {
         return Err(format!(
-            "language '{}' is not built in (built in: rust, typescript, tsx, javascript, python, go, json); \
+            "language '{}' is not built in (built in: rust, typescript, tsx, javascript, python, go, json, csharp, java, c, cpp, ruby, php, kotlin, bash); \
              install the ast-grep CLI for others (npm i -g @ast-grep/cli)",
             lang.unwrap_or("?")
         ));

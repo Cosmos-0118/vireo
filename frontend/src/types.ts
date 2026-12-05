@@ -513,6 +513,12 @@ export interface ReleaseStatus {
   dirty_files: string[];
   /** Most recent release tags, newest first. */
   releases: ReleaseTag[];
+  /** Explicit target requested via `version` (notes/next commands describe this version). */
+  target?: string | null;
+  /** Draft notes already written for a version other than the commit-based suggestion. */
+  existing_notes?: string | null;
+  /** Pre-1.0 hint: the minor bump comes from few `feat` commits among many fixes. */
+  patch_note?: string | null;
 }
 
 export interface ReleaseTag {
@@ -553,6 +559,12 @@ export interface ReleaseReport {
   tag: string;
   ok: boolean;
   checks: ReleaseCheck[];
+  /** `verify` only: nothing is wrong yet, but CI or the GitHub release has not finished. */
+  pending?: boolean;
+  /** Where to follow a pending release (the CI run, or the repo's Actions page). */
+  ci_url?: string | null;
+  /** What to do next while pending. */
+  next_step?: string | null;
 }
 
 export interface ReleaseChange {

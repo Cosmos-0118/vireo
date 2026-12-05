@@ -3,10 +3,10 @@
 pub const USAGE: &str = "vx <map|outline|view|search|xref|git|undo|apply|replace|edit|symbol|create|ast|check|release|mcp> ...   (vx help for details)\n\
   vx map [query] [--dir D]\n\
   vx outline <file>\n\
-  vx view <file> [symbol|@line|A..B,C..D] [--fold] [--hashes]  |  vx view <file:A..B> <file2?outline> ...\n\
-  vx search <regex> [path] [-g G]... [-p P] [-C N] [-F] [-i] [-l] [--limit N] [--hashes]\n\
+  vx view <file> [symbol|@line|A..B,C..D] [--fold] [--hashes] [--allow-outside] [--allow-dir D]  |  vx view <file:A..B> <file2?outline> ...\n\
+  vx search <regex> [path] [-g G]... [-p P] [-C N] [-F] [-i] [-l] [--limit N] [--hashes] [--allow-outside] [--allow-dir D]\n\
   vx xref <symbol> [def|refs|callers|callees|impact] [--path P] [--limit N]\n\
-  vx git [status|diff|blame|log] [path] [target] [--base REF] [--staged] [--stat] [--limit N]\n\
+  vx git [status|diff|blame|log] [path] [target] [--base REF] [--staged] [--stat] [--limit N]  |  vx git show [ref] [path] [--stat]  |  vx git stash [list|show|push|pop|apply|drop] [ref] [-m MSG] [-u]\n\
   vx undo [steps] [path] [--list] [--dry-run] [--force]\n\
   vx apply [--file F] [--dry-run] [--partial]                                        (V4A / anchored patch on stdin or --file)\n\
   vx replace <old> <new> [path] [-g G]... [-r] [--dry-run] [--expected N] [--all-files]\n\
@@ -15,8 +15,8 @@ pub const USAGE: &str = "vx <map|outline|view|search|xref|git|undo|apply|replace
   vx create <file> [--force] [--text T|--file F]\n\
   vx ast '<pattern>' [--inside P] [--has P] [--not P] [--kind K] [-r '<rewrite>' [--dry-run]] [-l lang] [path]\n\
   vx check [--raw] [--warnings] [--focus changed] [--test-for FILE|SYM] [--timeout S] [--dir D] [--cmd C | cmd args...]\n\
-  vx release [status|preflight|notes|bump|draft|publish|verify|activity] [patch|minor|major|prerelease|X.Y.Z] [--dry-run] [--skip-tests] [--write] [--changelog] [--notes-file F] [--publish] [--no-push] [--asset G]... [--only FILE]... [--json]\n\
-  vx mcp [--workspace DIR] [--read-only]";
+  vx release [status|preflight|notes|bump|draft|publish|verify|activity|body] [patch|minor|major|prerelease|X.Y.Z] [--dry-run] [--skip-tests] [--write] [--changelog] [--notes-file F] [--publish] [--no-push] [--asset G]... [--only FILE]... [--tag T] [--json]\n\
+  vx mcp [--workspace DIR] [--read-only] [--allow-dir DIR]...";
 
 pub const HELP: &str = "vx - token-lean code tools: hash-anchored view/edit, atomic patches & replace, smart search, symbol ops, repo map, build check, MCP server\n\
 \n\
@@ -27,6 +27,8 @@ pub const HELP: &str = "vx - token-lean code tools: hash-anchored view/edit, ato
   vx search <regex> [path] [-g G]... [-C N] [-F] [-i] [-l] [--limit N]\n\
                                   anchored search (`file:N#hash| text`); auto-recovers monorepo paths/globs (e.g. `src/**` -> `**/src/**`),\n\
                                   `-C N` prints anchored context lines, `-F` literal search, `-l` files with hit counts\n\
+                                  read-only outside the workspace: `--allow-outside` (absolute path) or `--allow-dir DIR` / `VX_READ_DIRS` (also on `view`/`mcp`); writes never leave the workspace\n\
+  vx git [status|diff|blame|log|show|stash] ...   anchored git; `diff --stat`, `show [ref] [--stat]`, `stash list|show` (read-only) and `stash push|pop|apply|drop` (mutating)\n\
   vx apply [--file F] [--dry-run] atomic multi-file/multi-hunk V4A patch (anchored `@@ A#h..B#h` or context `@@` hunks; `vx help apply`)\n\
   vx replace <old> <new> [path] [-g G]... [-r] [--dry-run] [--expected N] [--all-files]\n\
                                   atomic literal (default) or regex (`-r`; groups `$1`/`\\1`, `^`/`$` per line) replace across 1 or many files with syntax checks & CRLF preservation\n\
@@ -47,10 +49,11 @@ pub const HELP: &str = "vx - token-lean code tools: hash-anchored view/edit, ato
       draft [ver] [--dry-run] [--notes-file F]   stage a private GitHub DRAFT release from the notes file (no bump, tag or push); in CI mode a tag push publishes publicly, so draft first\n\
       publish [ver] [--dry-run] [--no-push] [--publish] [--skip-tests] [--notes-file F] [--asset GLOB]...\n\
                                   preflight -> bump -> commit -> tag -> push (CI-tag repos) or draft GitHub release (--publish makes it public). ALWAYS --dry-run first.\n\
-      verify [ver]                remote tag, GitHub release state + assets, CI run for the tag\n\
+      verify [ver]                remote tag, GitHub release state + assets, CI run for the tag; says `pending` (not healthy) while CI or the release is unfinished\n\
+      body <tag>                  release notes of an existing tag (`--tag T` works too)\n\
       activity                    recent release actions (Releases page, agents, CLI), newest first\n\
       Custom version files / assets / checks: `.vireo/release.json` ({\"files\":[{\"path\",\"pattern\"}],\"exclude\":[],\"assets\":[],\"checks\":[],\"mode\":\"ci|gh|local\"}).\n\
-  vx mcp [--workspace DIR] [--read-only]\n\
+  vx mcp [--workspace DIR] [--read-only] [--allow-dir DIR]...\n\
                                   stdio MCP JSON-RPC 2.0 server exposing vx tools with zero shell quoting\n\
 \n\
 Workflow: map or search -> outline / view (copy N#hh anchors) -> apply / replace / edit / symbol -> check.\n\

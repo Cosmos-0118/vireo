@@ -9,7 +9,7 @@ use super::code_intel;
 
 /// Sent in the MCP `initialize` reply and shown in every session, so it stays a short pointer;
 /// argument shapes and edge cases live in each tool's schema, which hosts load only on use.
-const MCP_INSTRUCTIONS: &str = "vx: repo map/search/view/xref/git/explore, anchored edits, undo, and build checks. Schemas may be deferred: load map, search, view, xref, git, explore, edit, apply, check together before first use. Lines `N|code` are implicitly hash-bound to `@rN` in the session journal, so plain line numbers auto-relocate across edits without re-reading; `N#hh` and `N@rV` also work. Wrong or missing workspace (results from an IDE install folder, `path is outside the workspace`)? Pass `workspace: \"<absolute repo dir>\"` on any call (not allowed when the server is pinned), or run the `vx` CLI from a shell inside the repo; don't fall back to raw grep/cat.";
+const MCP_INSTRUCTIONS: &str = "vx: repo map/search/view/xref/git/explore, anchored edits, undo, and build checks. Schemas may be deferred: load map, search, view, xref, git, explore, edit, apply, check together before first use. Lines `N|code` are implicitly hash-bound to `@rN` in the session journal, so plain line numbers auto-relocate across edits without re-reading; `N#hh` and `N@rV` also work. `search`/`view` accept `allow_outside: true` for read-only access to an absolute path outside the workspace (writes never do). Wrong or missing workspace (results from an IDE install folder, `path is outside the workspace`)? Pass `workspace: \"<absolute repo dir>\"` on any call (not allowed when the server is pinned), or run the `vx` CLI from a shell inside the repo; don't fall back to raw grep/cat.";
 
 pub fn mcp_tools(read_only: bool) -> Value {
     let mut tools = vec![
@@ -36,7 +36,8 @@ pub fn mcp_tools(read_only: bool) -> Value {
                     "specs": { "type": "array", "items": { "type": "string" }, "description": "Optional batch list of `file[:range_or_symbol][?outline|?fold]` specs" },
                     "outline": { "type": "boolean", "description": "If true, return symbol/heading outline with line ranges" },
                     "fold": { "type": "boolean", "description": "If true, collapse multi-line function/method bodies to single signature lines" },
-                    "hashes": { "type": "boolean", "description": "If true, print explicit N#hh| hashes on every line" }
+                    "hashes": { "type": "boolean", "description": "If true, print explicit N#hh| hashes on every line" },
+                    "allow_outside": { "type": "boolean", "description": "Read-only: allow an absolute `path`/`specs` outside the workspace (env vars and ~ expand; also `VX_READ_DIRS`). Never enables writes. Alias `external`" }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -57,7 +58,8 @@ pub fn mcp_tools(read_only: bool) -> Value {
                     "context": { "type": "integer", "description": "Lines of context around each match (0..10)" },
                     "files_only": { "type": "boolean", "description": "List matching files with hit counts instead of lines" },
                     "limit": { "type": "integer", "description": "Max hits/files to return (default 80, max 500)" },
-                    "hashes": { "type": "boolean", "description": "If true, print explicit N#hh| hashes on every line" }
+                    "hashes": { "type": "boolean", "description": "If true, print explicit N#hh| hashes on every line" },
+                    "allow_outside": { "type": "boolean", "description": "Read-only: allow an absolute `path` outside the workspace (env vars and ~ expand; also `VX_READ_DIRS`). Hits are relative to that path. Alias `external`" }
                 },
                 "required": []
             },
@@ -80,24 +82,28 @@ pub fn mcp_tools(read_only: bool) -> Value {
         }),
         json!({
             "name": "git",
-            "description": "Anchored Git intelligence: `status`, `diff` (with live line numbers, `@rN` revisions, and changed symbols — editable immediately without calling view), coalesced `blame` (ranges or symbols), and compact `log`.",
+            "description": "Anchored Git intelligence: `status`, `diff` (live line numbers, `@rN`, changed symbols; `stat: true` for --stat), `show` (commit header + stat/patch), coalesced `blame`, compact `log`, and `stash` (`subcommand` list|show are read-only; push|pop|apply|drop change the repo and are refused in read-only mode and in explore).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "diff", "blame", "log"], "description": "Default `status`" },
-                    "path": { "type": "string", "description": "Optional file or directory path" },
-                    "target": { "type": "string", "description": "For `blame`: optional line range A..B, Symbol, or @line" },
-                    "base": { "type": "string", "description": "For `diff`/`log`: base ref or `staged`" },
+                    "action": { "type": "string", "enum": ["status", "diff", "blame", "log", "show", "stash"], "description": "Default `status`" },
+                    "path": { "type": "string", "description": "Optional file or directory path (may be a file deleted from disk for diff/log/show)" },
+                    "target": { "type": "string", "description": "For `blame`: optional line range A..B, Symbol, or @line. For `show`: the commit; for `stash`: the ref (`stash@{0}` or `0`)" },
+                    "base": { "type": "string", "description": "For `diff`/`log`/`show`: base ref, commit, range `a..b`, or `staged`" },
                     "staged": { "type": "boolean", "description": "For `diff`: show staged changes (--cached)" },
-                    "stat": { "type": "boolean", "description": "For `log`: include diffstat" },
-                    "limit": { "type": "integer", "description": "For `log`: max commits (default 15)" }
+                    "stat": { "type": "boolean", "description": "For `diff`/`log`/`show`/`stash show`: diffstat only" },
+                    "limit": { "type": "integer", "description": "For `log`/`stash list`: max entries (default 15)" },
+                    "subcommand": { "type": "string", "enum": ["list", "show", "push", "pop", "apply", "drop"], "description": "For `stash` (default `list`)" },
+                    "message": { "type": "string", "description": "For `stash push`: message (-m)" },
+                    "include_untracked": { "type": "boolean", "description": "For `stash push`: include untracked files (-u)" }
                 }
             },
-            "annotations": { "readOnlyHint": true }
+            // Not read-only as a whole: `stash push|pop|apply|drop` mutate (gated in `handle_mcp_request`).
+            "annotations": { "readOnlyHint": false }
         }),
         json!({
             "name": "explore",
-            "description": "Run multiple read-only queries (`map`, `outline`, `view`, `search`, `xref`, `git`, read-only `ast`) concurrently in ONE tool call under a fairly split output budget.",
+            "description": "Run multiple read-only queries (`map`, `outline`, `view`, `search`, `xref`, `git`, read-only `ast`) concurrently in ONE tool call; the output budget is shared max-min fairly (small results keep everything, nothing is dropped) and cut steps are named in a trailing `⚠ explore budget cut` line. Mutating git (stash push/pop/apply/drop) is refused.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -234,11 +240,12 @@ pub fn mcp_tools(read_only: bool) -> Value {
             }),
             json!({
                 "name": "release",
-                "description": "Release engine (Rust/Node/Tauri/.NET/Python/Java/Go). `status` (default) shows stacks, version drift, commits since the last tag and the exact next command. Others: preflight, notes (write:true saves an editable draft), bump, draft (stage a private GitHub draft release from the notes; no tag or push), publish, verify, activity. In CI mode a tag push publishes publicly, so run draft first. Always publish {dry_run:true} first and show the plan; every action shows live on the user's Releases page.",
+                "description": "Release engine (Rust/Node/Tauri/.NET/Python/Java/Go). `status` (default; pass `version` to preview a target) shows stacks, version drift, commits since the last tag, existing draft notes and the exact next command. Others: preflight, notes (write:true saves an editable draft), bump, draft (stage a private GitHub draft release from the notes; no tag or push), publish, verify (reports `pending` while CI/the release is unfinished), activity, body (`tag`: release notes). In CI mode a tag push publishes publicly, so run draft first. Always publish {dry_run:true} first and show the plan; every action shows live on the user's Releases page.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["status", "preflight", "notes", "bump", "draft", "publish", "verify", "activity"] },
+                        "action": { "type": "string", "enum": ["status", "preflight", "notes", "bump", "draft", "publish", "verify", "activity", "body"] },
+                        "tag": { "type": "string", "description": "body: the release tag whose notes to show" },
                         "version": { "type": "string", "description": "patch | minor | major | prerelease | X.Y.Z[-pre]. Omit to use the suggested version" },
                         "dry_run": { "type": "boolean", "description": "bump/publish: report what would happen, change nothing" },
                         "skip_tests": { "type": "boolean", "description": "preflight/publish: skip the build & test gate" },
@@ -288,6 +295,21 @@ pub fn mcp_tools(read_only: bool) -> Value {
                 "annotations": { "readOnlyHint": false }
             }),
         ]);
+    } else {
+        // Read-only servers still answer release questions; every state-changing action is refused.
+        tools.push(json!({
+            "name": "release",
+            "description": "Read-only release inspection: `status` (default; pass `version` to preview a target), `verify` (reports `pending` while CI/the release is unfinished), `activity`, and `body` (`tag`: release notes). Publishing actions are disabled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "verify", "activity", "body"] },
+                    "version": { "type": "string", "description": "patch | minor | major | prerelease | X.Y.Z[-pre]" },
+                    "tag": { "type": "string", "description": "body: the release tag whose notes to show" }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }));
     }
     Value::Array(tools)
 }
@@ -334,9 +356,18 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
                 }
             }
             let is_ro_ast = name == "ast" && args.get("rewrite").and_then(|v| v.as_str()).is_none_or(|r| r.is_empty());
-            if read_only && !matches!(name, "map" | "view" | "search" | "xref" | "git" | "explore") && !is_ro_ast {
+            let allowed_ro = matches!(name, "map" | "view" | "search" | "xref" | "explore")
+                || is_ro_ast
+                || (name == "git" && is_ro_git(&args))
+                || (name == "release" && matches!(release_action(&args), "status" | "verify" | "activity" | "body"));
+            if read_only && !allowed_ro {
+                let what = match name {
+                    "git" => format!("git {} {}", str_arg(&args, &["action", "command"]).unwrap_or("stash"), str_arg(&args, &["subcommand", "op"]).unwrap_or("")).trim().to_string(),
+                    "release" => format!("release {}", release_action(&args)),
+                    other => other.to_string(),
+                };
                 return ok(json!({
-                    "content": [{ "type": "text", "text": format!("Error: `{name}` is disabled in read-only mode") }],
+                    "content": [{ "type": "text", "text": format!("Error: `{what}` is disabled in read-only mode") }],
                     "isError": true
                 }));
             }
@@ -352,7 +383,10 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
             };
             match code_intel::run_op(ws, op, &payload) {
                 Ok(text) => {
-                    let is_err = matches!(op, "check" | "release") && code_intel::check_failed(&text);
+                    // Only runs whose verdict is a pass/fail report: `notes`/`body`/`status` echo commit text.
+                    let verdict = op == "check"
+                        || (op == "release" && matches!(release_action(&payload), "preflight" | "publish" | "bump" | "draft" | "verify"));
+                    let is_err = verdict && code_intel::check_failed(&text);
                     ok(json!({
                         "content": [{ "type": "text", "text": text }],
                         "isError": is_err
@@ -368,8 +402,26 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
     }
 }
 
+fn str_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| args.get(*k).and_then(Value::as_str)).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// The `release` action, resolving the `command` / `subcommand` aliases; `status` by default.
+fn release_action(args: &Value) -> &str {
+    str_arg(args, &["action", "command", "subcommand"]).unwrap_or("status")
+}
+
+/// True for `git` calls that cannot change the repo: everything except `stash push|pop|apply|drop`.
+fn is_ro_git(args: &Value) -> bool {
+    code_intel::is_read_only_git(
+        str_arg(args, &["action", "command"]).unwrap_or("status"),
+        str_arg(args, &["subcommand", "op"]),
+    )
+}
+
 /// Tools that never write source files. They run on worker threads so a slow `check` (or a big
-/// `search`) can't block the requests queued behind it on the single stdio pipe.
+/// `search`) can't block the requests queued behind it on the single stdio pipe. A mutating
+/// `git stash` stays on the serialized main loop.
 fn runs_concurrently(req: &Value) -> bool {
     let p = &req["params"];
     let name = p["name"].as_str();
@@ -378,10 +430,11 @@ fn runs_concurrently(req: &Value) -> bool {
         && (args.get("rewrite").and_then(|v| v.as_str()).is_none_or(|r| r.is_empty())
             || args["dry_run"].as_bool() == Some(true));
     req["method"] == "tools/call"
-        && (matches!(name, Some("map" | "view" | "search" | "check" | "xref" | "git" | "explore"))
+        && (matches!(name, Some("map" | "view" | "search" | "check" | "xref" | "explore"))
+            || (name == Some("git") && is_ro_git(args))
             || ro_ast
             // Read-only release stages (preflight can run a long build) must not block the pipe.
-            || (name == Some("release") && matches!(args["action"].as_str().unwrap_or("status"), "status" | "preflight" | "verify" | "activity")))
+            || (name == Some("release") && matches!(release_action(args), "status" | "preflight" | "verify" | "activity" | "body")))
 }
 
 fn send(line: &Value) -> bool {
@@ -460,6 +513,10 @@ fn clean_path(s: &str) -> PathBuf {
 /// The first absolute `path`/`dir`/`cwd`/`specs[0]` of a tool call, looking inside batched
 /// `steps` (explore), `queries` (search) and `edits` too.
 fn absolute_target(args: &Value) -> Option<PathBuf> {
+    // A read-only `allow_outside` call names a path on purpose: it must never rebind the workspace.
+    if args["allow_outside"].as_bool() == Some(true) || args["external"].as_bool() == Some(true) {
+        return None;
+    }
     let spec0 = args["specs"].as_array().and_then(|a| a.first()).and_then(|s| s.as_str()).map(|s| code_intel::split_view_spec(s).0.to_string());
     ["path", "dir", "cwd"]
         .iter()
@@ -665,6 +722,93 @@ mod root_tests {
 
     fn uri_of(p: &Path) -> String {
         format!("file:///{}", p.to_string_lossy().replace('\\', "/").trim_start_matches('/'))
+    }
+
+    #[test]
+    fn allow_outside_calls_never_rebind_the_workspace() {
+        let (base, repo, launch) = fixture("ext");
+        let file = repo.join("src/a.rs").to_string_lossy().to_string();
+        for key in ["allow_outside", "external"] {
+            // Unconfirmed launch folder: a plain absolute path adopts its repo ...
+            let r = root(&launch, false, false);
+            adopt_workspace(&r, &call(json!({"path": file}))).unwrap();
+            assert_eq!(norm(&r.read().unwrap().path), norm(&repo));
+            // ... but a read-only external path never does (and the missing workspace is reported).
+            let r = root(&launch, false, false);
+            let e = adopt_workspace(&r, &call(json!({"path": file, key: true}))).unwrap_err();
+            assert!(e.contains("no workspace"), "{e}");
+            assert_eq!(r.read().unwrap().path, launch);
+            // Batched steps carry the flag too.
+            let r = root(&launch, false, false);
+            assert!(adopt_workspace(&r, &call(json!({"steps": [{"op": "view", "path": file, key: true}]}))).is_err());
+            assert_eq!(r.read().unwrap().path, launch);
+            // A confirmed workspace stays put either way.
+            let r = root(&launch, true, false);
+            adopt_workspace(&r, &call(json!({"path": file, key: true}))).unwrap();
+            assert_eq!(r.read().unwrap().path, launch);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_non_mutating_calls_run_concurrently_and_aliases_are_resolved() {
+        let req = |name: &str, args: Value| json!({"method": "tools/call", "params": {"name": name, "arguments": args}});
+        for (name, args, expect) in [
+            ("git", json!({"action": "status"}), true),
+            ("git", json!({"action": "show"}), true),
+            ("git", json!({"action": "stash"}), true),
+            ("git", json!({"action": "stash", "subcommand": "list"}), true),
+            ("git", json!({"action": "stash", "subcommand": "push"}), false),
+            ("git", json!({"command": "stash", "op": "pop"}), false),
+            ("git", json!({"action": "stash", "subcommand": "drop"}), false),
+            ("release", json!({"action": "verify"}), true),
+            ("release", json!({"action": "body"}), true),
+            ("release", json!({"command": "verify"}), true),
+            ("release", json!({"subcommand": "activity"}), true),
+            ("release", json!({"command": "publish"}), false),
+            ("release", json!({"subcommand": "draft"}), false),
+            ("release", json!({}), true),
+            ("edit", json!({}), false),
+            ("search", json!({"query": "x"}), true),
+        ] {
+            assert_eq!(runs_concurrently(&req(name, args.clone())), expect, "{name} {args}");
+        }
+        assert_eq!(release_action(&json!({"subcommand": "verify"})), "verify");
+        assert_eq!(release_action(&json!({"action": "notes", "command": "x"})), "notes");
+    }
+
+    #[test]
+    fn notes_and_status_text_never_set_is_error_even_when_a_commit_starts_with_a_cross() {
+        let ws = std::env::temp_dir().join(format!("vx-mcp-iserr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let sh = |args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(&ws).args(args).output().unwrap();
+            assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["config", "user.email", "t@example.com"]);
+        sh(&["config", "user.name", "T"]);
+        sh(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(ws.join("a.txt"), "1").unwrap();
+        sh(&["add", "."]);
+        sh(&["commit", "-qm", "chore: init"]);
+        sh(&["tag", "-a", "v0.1.0", "-m", "v0.1.0"]);
+        std::fs::write(ws.join("a.txt"), "2").unwrap();
+        sh(&["commit", "-qam", "✖ fix: a subject that starts with a cross"]);
+        let call = |action: &str| {
+            let r = handle_mcp_request(&ws, false, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"release","arguments":{"action": action, "version": "0.1.1"}}})).unwrap();
+            (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+        };
+        let (err, t) = call("notes");
+        assert!(t.contains("✖ fix: a subject") || t.contains("a subject that starts with a cross"), "{t}");
+        assert!(!err, "notes output is not a verdict: {t}");
+        let (err, _) = call("status");
+        assert!(!err);
+        // A genuine verdict still sets it (the tag for 0.1.1 does not exist).
+        let (err, t) = call("verify");
+        assert!(err && t.contains("✖"), "{t}");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

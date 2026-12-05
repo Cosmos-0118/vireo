@@ -128,6 +128,49 @@ pub(crate) struct Outcome {
     pub rewritten: Vec<(String, usize)>,
     /// Staged FileOps when `stage_only` is true (e.g. `ast { rewrite, dry_run: true }`).
     pub staged_ops: Vec<FileOp>,
+    /// Candidate files that were parsed and matched against the pattern.
+    pub files_scanned: usize,
+    /// Languages of the scanned files (the requested languages when nothing was scanned).
+    pub langs_tried: Vec<&'static str>,
+    /// Why a zero-match result may be the pattern's fault: it parsed with errors / missing nodes
+    /// in a scanned language.
+    pub pattern_syntax_warnings: Vec<String>,
+}
+
+pub(crate) fn lang_name(l: Lang) -> &'static str {
+    match l {
+        Lang::Rust => "rust",
+        Lang::Ts => "typescript",
+        Lang::Tsx => "tsx",
+        Lang::Js => "javascript",
+        Lang::Py => "python",
+        Lang::Go => "go",
+        Lang::Json => "json",
+        Lang::CSharp => "csharp",
+        Lang::Java => "java",
+        Lang::C => "c",
+        Lang::Cpp => "cpp",
+        Lang::Ruby => "ruby",
+        Lang::Php => "php",
+        Lang::Kotlin => "kotlin",
+        Lang::Bash => "bash",
+    }
+}
+
+/// Does `pat` (metavariables already rewritten for `lang`) parse as a complete construct? A pattern
+/// like `pub fn $NAME($$$)` is only a signature (no body), so it matches nothing in real code.
+fn pattern_is_incomplete(lang: Lang, pat: &str) -> bool {
+    let Some(tree) = super::symbols::parse_tree(lang, pat) else { return false };
+    let mut errs = Vec::new();
+    if let Some(found) = super::symbols::syntax_errors(Some(lang), pat) {
+        errs = found;
+    }
+    // A bare expression has no trailing `;` at the top level: that alone is not a problem.
+    if errs.iter().any(|(_, m)| m != "missing `;`") {
+        return true;
+    }
+    let root = tree.root_node();
+    matches!(root.named_child(0).map(|n| n.kind()), Some("function_signature_item"))
 }
 
 struct CompiledLang {
@@ -232,6 +275,28 @@ pub(crate) fn run(
     }
 
     let files = collect_files(target, &compiled.iter().map(|c| c.lang).collect::<Vec<_>>());
+    let mut langs_tried: Vec<Lang> = Vec::new();
+    for (_, l) in &files {
+        if !langs_tried.contains(l) {
+            langs_tried.push(*l);
+        }
+    }
+    if langs_tried.is_empty() {
+        langs_tried = compiled.iter().map(|c| c.lang).collect();
+    }
+    let mut pattern_syntax_warnings: Vec<String> = Vec::new();
+    if !pat_str.is_empty() {
+        for &l in &langs_tried {
+            let processed = SgLang(l).pre_process_pattern(pat_str);
+            if pattern_is_incomplete(l, &processed) {
+                pattern_syntax_warnings.push(format!(
+                    "Warning: pattern `{pat_str}` parsed with incomplete syntax in {} (try including a body `{{ $$$ }}` or using `kind` filter).",
+                    lang_name(l)
+                ));
+            }
+        }
+    }
+    let files_scanned = files.len();
     let results: Mutex<Vec<FileHits>> = Mutex::new(Vec::new());
     let write_err: Mutex<Option<String>> = Mutex::new(None);
     // (path, rel, original text, new text) of every file rewritten, for rollback + journal + undo.
@@ -309,6 +374,9 @@ pub(crate) fn run(
         matches: Vec::new(),
         rewritten: Vec::new(),
         staged_ops: Vec::new(),
+        files_scanned,
+        langs_tried: langs_tried.iter().map(|l| lang_name(*l)).collect(),
+        pattern_syntax_warnings,
     };
     for (rel, found, edits, staged) in results {
         if edits > 0 {

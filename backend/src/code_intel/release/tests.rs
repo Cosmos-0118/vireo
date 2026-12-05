@@ -408,3 +408,82 @@ fn cargo_workspace_lockfile_sync_and_precommitted_as_is_publish() {
     assert_eq!(sh(&ws, &["tag", "--list"]), "v0.2.0");
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+/// A repo at v0.9.3 with `feat` + 2 fixes since the tag, so the commits suggest a pre-1.0 minor.
+fn repo_at_0_9_3(name: &str) -> PathBuf {
+    let ws = tmp(name);
+    init(&ws);
+    write(&ws, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.9.3\"\n");
+    sh(&ws, &["add", "."]);
+    sh(&ws, &["commit", "-qm", "chore: init"]);
+    sh(&ws, &["tag", "-a", "v0.9.3", "-m", "v0.9.3"]);
+    for (i, msg) in ["feat: add thing", "fix: crash one", "fix: crash two"].iter().enumerate() {
+        write(&ws, "src.rs", &i.to_string());
+        sh(&ws, &["add", "."]);
+        sh(&ws, &["commit", "-qm", msg]);
+    }
+    ws
+}
+
+#[test]
+fn status_version_hint_overrides_target_notes_and_next_commands() {
+    let ws = repo_at_0_9_3("status-hint");
+    write(&ws, ".vireo/release-notes/v0.9.4.md", "## v0.9.4\n\n- hand written\n");
+    let st: Value = serde_json::from_str(&run(&ws, &json!({ "action": "status", "version": "patch", "json": true })).unwrap()).unwrap();
+    // Commits still suggest 0.10.0, but everything else follows the requested target.
+    assert_eq!(st["suggested"]["version"], "0.10.0");
+    assert_eq!(st["target"], "0.9.4");
+    assert!(st["notes_path"].as_str().unwrap().ends_with("v0.9.4.md"), "{st}");
+    assert_eq!(st["notes_exists"], true);
+    assert!(st.get("existing_notes").is_none() && st.get("patch_note").is_none(), "{st}");
+    let text = run(&ws, &json!({ "action": "status", "version": "0.9.4" })).unwrap();
+    assert!(text.contains("target: 0.9.4") && text.contains("commits suggest 0.10.0"), "{text}");
+    assert!(text.contains("next: vx release preflight 0.9.4"), "{text}");
+    assert!(run(&ws, &json!({ "action": "status", "version": "sideways" })).is_err());
+}
+
+#[test]
+fn status_reports_existing_draft_notes_and_the_pre_1_0_patch_alternative() {
+    let ws = repo_at_0_9_3("status-existing");
+    write(&ws, ".vireo/release-notes/v0.9.4.md", "## v0.9.4\n\n- draft\n");
+    let st: Value = serde_json::from_str(&run(&ws, &json!({ "action": "status", "json": true })).unwrap()).unwrap();
+    assert_eq!(st["suggested"]["version"], "0.10.0");
+    assert!(st["existing_notes"].as_str().unwrap().contains("v0.9.4.md"), "{st}");
+    assert!(st["patch_note"].as_str().unwrap().contains("pass version: \"patch\" (0.9.4)"), "{st}");
+    let text = run(&ws, &json!({ "action": "status" })).unwrap();
+    assert!(text.contains("draft notes already exist for another version") && text.contains("v0.9.4.md"), "{text}");
+    assert!(text.contains("note: pre-1.0 minor bump from 1 feat commit(s) alongside 2 fix(es); pass version: \"patch\" (0.9.4)"), "{text}");
+    // Notes for the suggested version itself are not "another version".
+    write(&ws, ".vireo/release-notes/v0.10.0.md", "## v0.10.0\n");
+    std::fs::remove_file(ws.join(".vireo/release-notes/v0.9.4.md")).unwrap();
+    let st: Value = serde_json::from_str(&run(&ws, &json!({ "action": "status", "json": true })).unwrap()).unwrap();
+    assert!(st.get("existing_notes").is_none(), "{st}");
+}
+
+#[test]
+fn verify_takes_explicit_versions_and_tags_literally() {
+    let ws = repo_at_0_9_3("verify-version");
+    for arg in ["0.9.3", "v0.9.3"] {
+        let t = run(&ws, &json!({ "action": "verify", "version": arg })).unwrap();
+        assert!(t.starts_with("release 0.9.3 (v0.9.3)") && t.contains("✔ Local tag"), "{arg}: {t}");
+    }
+    // Only the keywords bump from the base.
+    let t = run(&ws, &json!({ "action": "verify", "version": "patch" })).unwrap();
+    assert!(t.starts_with("release 0.9.4") && t.contains("✖ Local tag"), "{t}");
+    // No remote and no GitHub: a plain local tag check, healthy, never pending.
+    let ok = run(&ws, &json!({ "action": "verify" })).unwrap();
+    assert!(ok.contains("release looks healthy") && !ok.contains("pending"), "{ok}");
+    let j: Value = serde_json::from_str(&run(&ws, &json!({ "action": "verify", "json": true })).unwrap()).unwrap();
+    assert!(j.get("pending").is_none(), "{j}");
+    let log = run(&ws, &json!({ "action": "activity" })).unwrap();
+    assert!(log.contains("verify"), "{log}");
+}
+
+#[test]
+fn draft_without_a_github_remote_errors_cleanly_in_text_and_json() {
+    let ws = repo_at_0_9_3("draft-none");
+    for as_json in [false, true] {
+        let e = run(&ws, &json!({ "action": "draft", "version": "0.9.4", "dry_run": true, "json": as_json })).unwrap_err();
+        assert!(e.contains("no GitHub `origin` remote"), "{e}");
+    }
+}

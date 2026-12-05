@@ -4,8 +4,8 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::doc::{hl, Doc};
@@ -27,6 +27,9 @@ pub(crate) struct Diag {
     label: String,
     /// help/note children, secondary span labels, tsc continuation lines.
     notes: Vec<String>,
+    /// A fatal `error: ...` line the compiler/cargo printed with no location (linker failure, bad
+    /// CLI argument). Only meaningful when the command failed: a passing run may print such lines.
+    unlocated: bool,
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -119,6 +122,20 @@ fn rustc_notes(m: &Value, primary_line: usize, prefix: &str) -> Vec<String> {
     notes
 }
 
+/// An unlocated `error:` message worth reporting: not cargo's own "aborting" / "could not compile" /
+/// "test failed" wrapper lines, which only restate that something above failed.
+fn is_fatal_unlocated(msg: &str) -> bool {
+    let m = msg.trim().to_ascii_lowercase();
+    !(m.starts_with("aborting due to")
+        || m.starts_with("could not compile")
+        || m.starts_with("test failed")
+        || m.starts_with("build failed")
+        || m.contains("previous error")
+        || m.contains("warning emitted")
+        || m.contains("warnings emitted")
+        || m.starts_with("process didn't exit successfully"))
+}
+
 pub(crate) fn parse_diags(raw: &str, prefix: &str) -> Vec<Diag> {
     let mut out: Vec<Diag> = Vec::new();
     let generic = lazy_re!(r"(?i)^(?P<f>[^\s:()][^:()]*?)(?:[:(](?P<l>\d+)(?:[:,](?P<c>\d+))?\)?):?\s*-?\s*(?P<sev>error|warning|fatal error)\b[:\s]*(?P<m>.*)$");
@@ -137,6 +154,9 @@ pub(crate) fn parse_diags(raw: &str, prefix: &str) -> Vec<Diag> {
         if let Some(c) = rustc_head.captures(l) {
             continuing = false;
             want_label = false;
+            if let Some(p) = pending.take() {
+                push_unlocated(&mut out, p);
+            }
             pending = Some((&c["lvl"] == "error", c.name("c").map_or(String::new(), |m| m.as_str().to_string()), c["m"].to_string()));
             continue;
         }
@@ -151,11 +171,15 @@ pub(crate) fn parse_diags(raw: &str, prefix: &str) -> Vec<Diag> {
                     msg,
                     label: String::new(),
                     notes: Vec::new(),
+                    unlocated: false,
                 });
                 want_label = true;
                 continue;
             }
-            // No location (e.g. `error: could not compile ...`): not a located diagnostic.
+            // No location: keep a fatal `error:` (linker failure, `unexpected argument`) so it is not
+            // lost, but not the generic wrappers cargo adds after the real diagnostics.
+            push_unlocated(&mut out, (error, code, msg));
+            want_label = false;
         }
         if want_label {
             if let Some(c) = rustc_label.captures(l) {
@@ -200,6 +224,7 @@ pub(crate) fn parse_diags(raw: &str, prefix: &str) -> Vec<Diag> {
                 msg,
                 label: clip(&label, 140),
                 notes: rustc_notes(m, line, prefix),
+                unlocated: false,
             });
         } else if let Some(c) = generic.captures(l) {
             let mut msg = c["m"].trim().to_string();
@@ -218,6 +243,7 @@ pub(crate) fn parse_diags(raw: &str, prefix: &str) -> Vec<Diag> {
                 msg,
                 label: String::new(),
                 notes: Vec::new(),
+                unlocated: false,
             });
             continuing = true;
         } else if continuing && l.starts_with(char::is_whitespace) && !l.trim().is_empty() {
@@ -230,9 +256,30 @@ pub(crate) fn parse_diags(raw: &str, prefix: &str) -> Vec<Diag> {
             continuing = false;
         }
     }
+    if let Some(p) = pending.take() {
+        push_unlocated(&mut out, p);
+    }
     let mut seen = HashSet::new();
     out.retain(|d| seen.insert((d.file.clone(), d.line, d.msg.clone())));
     out
+}
+
+/// Keep a fatal `error:` that had no `-->` location (linker failure, `unexpected argument`) so it
+/// is not lost; the generic wrapper lines cargo adds are skipped.
+fn push_unlocated(out: &mut Vec<Diag>, (error, code, msg): (bool, String, String)) {
+    if error && is_fatal_unlocated(&msg) {
+        out.push(Diag {
+            file: String::new(),
+            line: 0,
+            col: 0,
+            error: true,
+            code,
+            msg,
+            label: String::new(),
+            notes: Vec::new(),
+            unlocated: true,
+        });
+    }
 }
 
 fn render_list(ws: &Path, out: &mut String, list: &[&Diag], cap: usize, changed: &HashSet<String>) {
@@ -315,7 +362,7 @@ fn render_diags_focused(
         errors.sort_by_key(|d| !changed.contains(&d.file));
         warns.sort_by_key(|d| !changed.contains(&d.file));
     }
-    let files: HashSet<&str> = errors.iter().map(|d| d.file.as_str()).collect();
+    let files: HashSet<&str> = errors.iter().map(|d| d.file.as_str()).filter(|f| !f.is_empty()).collect();
     let changed_errs = errors.iter().filter(|d| changed.contains(&d.file)).count();
     let focus_note = if focus_changed && changed_errs > 0 && changed_errs < errors.len() {
         format!(", {changed_errs} in changed files listed first")
@@ -328,6 +375,12 @@ fn render_diags_focused(
         if warns.is_empty() { String::new() } else { format!(", {} warning(s)", warns.len()) },
         files.len()
     );
+    if focus_changed && changed_errs == 0 && !errors.is_empty() {
+        out.push_str(&format!(
+            "(0 errors in changed files; showing {} error(s) in untouched files)\n",
+            errors.len()
+        ));
+    }
     let shown_errors: Vec<&Diag> = if focus_changed && changed_errs > 0 {
         errors.iter().copied().filter(|d| changed.contains(&d.file)).collect()
     } else {
@@ -485,6 +538,20 @@ pub(crate) fn env_hint(raw: &str) -> Option<String> {
     None
 }
 
+/// Command-line mistakes that look like code failures. Needs the command that was run, which
+/// `env_hint` (output only) does not see.
+pub(crate) fn cmd_hint(cmd: &str, raw: &str) -> Option<String> {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let runs_cargo_test = words.windows(2).any(|w| w[0].trim_end_matches(".exe").ends_with("cargo") && w[1] == "test");
+    if runs_cargo_test && raw.contains("unexpected argument") && (raw.contains("Usage:") || raw.contains("cargo test")) {
+        return Some(
+            "hint: cargo test accepts only one positional filter; pass multiple filters after `--`, e.g. `cargo test -- filter1 filter2`"
+                .into(),
+        );
+    }
+    None
+}
+
 /// What a passing custom command printed, so a silent pass is stated rather than implied.
 fn quiet_note(raw: &str) -> String {
     let out: Vec<&str> = raw
@@ -514,7 +581,45 @@ pub(crate) fn test_summary(raw: &str) -> Option<String> {
     if !any && lazy_re!(r"(?i)no tests (ran|found|collected)|collected 0 items|Tests:\s+0 total").is_match(raw) {
         return Some("0 tests ran ⚠ (check the test name/filter)".to_string());
     }
+    if !any {
+        return js_test_summary(raw);
+    }
     any.then(|| format!("{p} passed, {f} failed{}", if ig > 0 { format!(", {ig} ignored") } else { String::new() }))
+}
+
+/// `node --test` (`# pass 5` / `ℹ pass 5`), vitest (`Tests  1 failed | 4 passed (5)`) and jest
+/// (`Tests:  1 failed, 4 passed, 5 total`) summaries.
+fn js_test_summary(raw: &str) -> Option<String> {
+    let count = |line: &str, word: &str| -> u64 {
+        let re = regex::Regex::new(&format!(r"(\d+) {word}\b")).ok();
+        re.and_then(|r| r.captures(line)).and_then(|c| c[1].parse().ok()).unwrap_or(0)
+    };
+    let fmt = |p: u64, f: u64, s: u64| -> String {
+        if p == 0 && f == 0 {
+            return "0 tests ran ⚠ (check the test name/filter)".to_string();
+        }
+        format!("{p} passed, {f} failed{}", if s > 0 { format!(", {s} ignored") } else { String::new() })
+    };
+    // node:test: TAP (`# pass 3`) or the spec reporter's trailer (`ℹ pass 3`).
+    let node = lazy_re!(r"(?m)^\s*(?:#|ℹ)\s+(pass|fail|skipped|todo|cancelled)\s+(\d+)\s*$");
+    let (mut p, mut f, mut s, mut seen) = (0u64, 0u64, 0u64, false);
+    for c in node.captures_iter(raw) {
+        let n: u64 = c[2].parse().unwrap_or(0);
+        seen = true;
+        match &c[1] {
+            "pass" => p = n,
+            "fail" | "cancelled" => f += n,
+            _ => s += n,
+        }
+    }
+    if seen {
+        return Some(fmt(p, f, s));
+    }
+    // vitest / jest: the one line that starts with `Tests`.
+    let line = raw.lines().map(str::trim).find(|l| {
+        lazy_re!(r"^Tests:?\s+\d+ \w+").is_match(l)
+    })?;
+    Some(fmt(count(line, "passed"), count(line, "failed"), count(line, "skipped") + count(line, "todo")))
 }
 
 /// Unfiltered output for `--raw`: cargo JSON lines are replaced by rustc's rendered text.
@@ -645,6 +750,9 @@ struct Running {
     cap: Capture,
     job: Job,
     started: Instant,
+    /// Set by the worker just before it sends its result: lets `list` tell a finished job from a
+    /// running one without consuming the buffered result.
+    done: Arc<AtomicBool>,
 }
 
 /// A check promoted to the background after its `wait` window, plus the jobs still queued behind it.
@@ -653,6 +761,10 @@ struct Suspended {
     queue: VecDeque<Job>,
     custom_cmd: bool,
     timeout_secs: u64,
+    /// The original call's report options, kept so polling the job keeps them unless overridden.
+    raw: bool,
+    warnings: bool,
+    focus: Option<String>,
 }
 
 static SUSPENDED: Mutex<Vec<(String, Suspended)>> = Mutex::new(Vec::new());
@@ -666,10 +778,14 @@ fn start_job(ws: &Path, job: Job, timeout_secs: u64) -> Running {
     let cap = Capture::default();
     let (tx, rx) = mpsc::channel();
     let (cap2, dur) = (cap.clone(), Duration::from_secs(timeout_secs.max(5)));
+    let done = Arc::new(AtomicBool::new(false));
+    let done2 = done.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(run_capture_into(c, dur, cap2));
+        let res = run_capture_into(c, dur, cap2);
+        done2.store(true, Ordering::Release);
+        let _ = tx.send(res);
     });
-    Running { rx, cap, job, started: Instant::now() }
+    Running { rx, cap, job, started: Instant::now(), done }
 }
 
 #[cfg(test)]
@@ -724,7 +840,11 @@ fn render_job(
         report.push_str(&format!("{mark} {label} exit {} ({:.1}s):\n{}\n", out.code, out.secs, raw_view(&raw)));
         return;
     }
-    let diags = parse_diags(&raw, prefix);
+    let mut diags = parse_diags(&raw, prefix);
+    if out.code == 0 {
+        // A passing run may print `error: ...` lines (test output, expected failures).
+        diags.retain(|d| !d.unlocated);
+    }
     let errors = diags.iter().filter(|d| d.error).count();
     let warns = diags.len() - errors;
     let tests = test_summary(&raw).map(|t| format!(", tests: {t}")).unwrap_or_default();
@@ -752,11 +872,23 @@ fn render_job(
             report.push_str(&passing_output(&out.stdout));
         }
     } else if errors > 0 {
-        report.push_str(&render_diags_focused(ws, &diags, label, out.secs, opts.warnings, focus_changed));
+        let mut rendered = render_diags_focused(ws, &diags, label, out.secs, opts.warnings, focus_changed);
+        // Environment / command-line problems (`link.exe` missing, `cargo test a b`) name the real
+        // cause; say it right under the header, before the diagnostics.
+        let env = if diags.iter().any(|d| d.unlocated) { env_hint(&raw) } else { None };
+        if let Some(h) = [env, cmd_hint(cmd_line, &raw)].into_iter().flatten().next() {
+            let at = rendered.find('\n').map_or(rendered.len(), |i| i + 1);
+            rendered.insert_str(at, &format!("{h}\n"));
+        }
+        report.push_str(&rendered);
     } else {
         let tail = compress_plain(&raw);
         let tail = if tail.trim().is_empty() { "(no output)".to_string() } else { tail };
-        let hint = env_hint(&raw).map(|h| format!("{h}\n")).unwrap_or_default();
+        let hint = [env_hint(&raw), cmd_hint(cmd_line, &raw)]
+            .into_iter()
+            .flatten()
+            .map(|h| format!("{h}\n"))
+            .collect::<String>();
         report.push_str(&format!("✖ {label} failed (exit {}, {:.1}s{tests}):\n{hint}{}\n", out.code, out.secs, tail));
     }
 }
@@ -805,7 +937,10 @@ fn drive(
                     let (_, old) = all.remove(0);
                     old.run.cap.cancel.store(true, Ordering::Relaxed);
                 }
-                all.push((id, Suspended { run, queue, custom_cmd, timeout_secs }));
+                all.push((
+                    id,
+                    Suspended { run, queue, custom_cmd, timeout_secs, raw: opts.raw, warnings: opts.warnings, focus: opts.focus.clone() },
+                ));
                 return Ok(report);
             }
         }
@@ -818,6 +953,60 @@ fn drive(
         output_budget()
     };
     Ok(report.chars().take(max).collect())
+}
+
+fn is_js_test_file(f: &str) -> bool {
+    [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].iter().any(|e| f.ends_with(e))
+}
+
+/// The JS/TS test command for a project: what `scripts.test` runs (`node --test`, vitest, jest, bun,
+/// mocha), else an installed vitest/jest, else `node --test` when test files exist, else `npm test`.
+/// `sym` is a test/symbol name to filter by; `filter` the fallback name when no files were found.
+fn js_test_command(pkg: &Value, files: &[String], sym: Option<&str>, filter: &str) -> String {
+    let script = pkg["scripts"]["test"].as_str().unwrap_or("");
+    let has_dep = |name: &str| pkg["devDependencies"].get(name).is_some() || pkg["dependencies"].get(name).is_some();
+    #[derive(PartialEq)]
+    enum Runner { Node, Vitest, Jest, Bun, Mocha, Npm }
+    let runner = if script.contains("node --test") || script.contains("node:test") {
+        Runner::Node
+    } else if script.contains("vitest") {
+        Runner::Vitest
+    } else if script.contains("jest") {
+        Runner::Jest
+    } else if script.contains("bun test") {
+        Runner::Bun
+    } else if script.contains("mocha") {
+        Runner::Mocha
+    } else if has_dep("vitest") {
+        Runner::Vitest
+    } else if has_dep("jest") {
+        Runner::Jest
+    } else if !files.is_empty() {
+        Runner::Node
+    } else {
+        Runner::Npm
+    };
+    let safe = |s: &str| s.chars().filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ')).collect::<String>();
+    let list = files.join(" ");
+    let tail = if files.is_empty() { filter.to_string() } else { list.clone() };
+    match runner {
+        Runner::Node => {
+            let mut cmd = String::from("node --test");
+            if let Some(name) = sym.map(safe).filter(|n| !n.trim().is_empty()) {
+                cmd.push_str(&format!(" --test-name-pattern={}", name.trim().replace(' ', "_")));
+            }
+            if !files.is_empty() {
+                cmd.push(' ');
+                cmd.push_str(&list);
+            }
+            cmd
+        }
+        Runner::Vitest => format!("npx --no-install vitest run {tail}"),
+        Runner::Jest => format!("npx --no-install jest {tail}"),
+        Runner::Bun => format!("bun test {tail}"),
+        Runner::Mocha => format!("npx --no-install mocha {tail}"),
+        Runner::Npm => format!("npm test -- {filter}"),
+    }
 }
 
 /// Synthesize a targeted test command `(dir_prefix, cmd_line)` for `test_for` (a file or symbol).
@@ -843,10 +1032,17 @@ fn select_test_command(ws: &Path, target: &str, cwd: Option<&Path>) -> Result<(S
     let target_ext = resolve_existing(ws, cwd, target, true, false)
         .ok()
         .and_then(|(p, _)| p.extension().map(|e| e.to_string_lossy().to_lowercase()));
+    // A path that did not resolve (or whose covering tests are not found yet) still says what
+    // language it is, so a JS/TS target is never run through `cargo test` in a mixed monorepo.
+    let typed_ext = Path::new(target)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .filter(|e| matches!(e.as_str(), "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "go" | "py"));
     let first_ext = test_files
         .first()
         .and_then(|f| Path::new(f).extension().map(|e| e.to_string_lossy().to_lowercase()))
-        .or(target_ext);
+        .or(target_ext)
+        .or(typed_ext);
 
     let filter = test_names
         .first()
@@ -869,27 +1065,19 @@ fn select_test_command(ws: &Path, target: &str, cwd: Option<&Path>) -> Result<(S
         }
     }
     // JS / TS project
-    if matches!(first_ext.as_deref(), Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") | None) {
+    if matches!(first_ext.as_deref(), Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts") | None) {
         if let Some(pfx) = find_manifest("package.json") {
-            let pkg_txt = std::fs::read_to_string(ws.join(&pfx).join("package.json")).unwrap_or_default();
-            let runner = if pkg_txt.contains("vitest") {
-                "npx --no-install vitest run"
-            } else if pkg_txt.contains("jest") {
-                "npx --no-install jest"
-            } else {
-                "npm test --"
-            };
+            let pkg: Value = std::fs::read_to_string(ws.join(&pfx).join("package.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or(Value::Null);
             let rel_files: Vec<String> = test_files
                 .iter()
-                .filter(|f| f.ends_with(".ts") || f.ends_with(".tsx") || f.ends_with(".js") || f.ends_with(".jsx"))
+                .filter(|f| is_js_test_file(f))
                 .take(4)
                 .map(|f| f.strip_prefix(&pfx).unwrap_or(f).to_string())
                 .collect();
-            let cmd = if !rel_files.is_empty() {
-                format!("{runner} {}", rel_files.join(" "))
-            } else {
-                format!("{runner} {filter}")
-            };
+            let cmd = js_test_command(&pkg, &rel_files, test_names.first().map(String::as_str), &filter);
             return Ok((pfx, cmd));
         }
     }
@@ -940,11 +1128,15 @@ pub fn check(ws: &Path, cmd: Option<&str>, timeout_secs: u64, opts: CheckOpts) -
                         .last_line()
                         .map(|l| format!("; latest: {}", clip(&l, 80)))
                         .unwrap_or_default();
-                    out.push_str(&format!(
-                        "  {id}: {} (running {:.0}s{latest})\n",
-                        s.run.job.2,
-                        s.run.started.elapsed().as_secs_f64()
-                    ));
+                    if s.run.done.load(Ordering::Acquire) {
+                        out.push_str(&format!("  {id}: {} (done, ready to collect: check {{\"job\":\"{id}\"}})\n", s.run.job.2));
+                    } else {
+                        out.push_str(&format!(
+                            "  {id}: {} (running {:.0}s{latest})\n",
+                            s.run.job.2,
+                            s.run.started.elapsed().as_secs_f64()
+                        ));
+                    }
                 }
                 return Ok(out);
             }
@@ -979,7 +1171,14 @@ pub fn check(ws: &Path, cmd: Option<&str>, timeout_secs: u64, opts: CheckOpts) -
         let Some(s) = taken else {
             return Err(format!("unknown check job `{id}` (already reported, or this server restarted)"));
         };
-        let opts = CheckOpts { wait: opts.wait.or(Some(POLL_WAIT_SECS)), ..opts };
+        // Report options set on the original call carry over; a poll may still turn more on.
+        let opts = CheckOpts {
+            wait: opts.wait.or(Some(POLL_WAIT_SECS)),
+            raw: opts.raw || s.raw,
+            warnings: opts.warnings || s.warnings,
+            focus: opts.focus.clone().or_else(|| s.focus.clone()),
+            ..opts
+        };
         // Earlier jobs' results were already part of the first reply; keep only what follows.
         return drive(ws, s.queue, String::new(), s.custom_cmd, s.timeout_secs, &opts, Some(s.run));
     }
@@ -1038,4 +1237,98 @@ pub fn check(ws: &Path, cmd: Option<&str>, timeout_secs: u64, opts: CheckOpts) -
         })
         .collect();
     drive(ws, jobs, report, cmd.is_some(), timeout_secs, &opts, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vireo-chk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn js_runner_comes_from_package_json_not_substring_guesses() {
+        let files = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let node = json!({"scripts": {"test": "node --test"}});
+        assert_eq!(js_test_command(&node, &files(&["test/a.test.mjs"]), None, "a"), "node --test test/a.test.mjs");
+        assert_eq!(
+            js_test_command(&node, &files(&["test/a.test.mjs"]), Some("adds numbers"), "a"),
+            "node --test --test-name-pattern=adds_numbers test/a.test.mjs"
+        );
+        // A dependency that merely mentions vitest in its name/description does not pick the runner.
+        let deceptive = json!({"description": "works with vitest and jest", "dependencies": {"left-pad": "1"}});
+        assert_eq!(js_test_command(&deceptive, &files(&["t/a.test.js"]), None, "a"), "node --test t/a.test.js");
+        let vitest = json!({"devDependencies": {"vitest": "^1"}});
+        assert_eq!(js_test_command(&vitest, &files(&["src/a.test.ts"]), None, "a"), "npx --no-install vitest run src/a.test.ts");
+        let jest = json!({"scripts": {"test": "jest --ci"}});
+        assert_eq!(js_test_command(&jest, &[], None, "adds"), "npx --no-install jest adds");
+        assert_eq!(js_test_command(&json!({"scripts": {"test": "bun test"}}), &files(&["a.test.ts"]), None, "a"), "bun test a.test.ts");
+        assert_eq!(js_test_command(&json!({"scripts": {"test": "mocha"}}), &[], None, "a"), "npx --no-install mocha a");
+        assert_eq!(js_test_command(&json!({"name": "x"}), &[], None, "a"), "npm test -- a");
+    }
+
+    #[test]
+    fn select_test_command_keeps_mjs_cjs_and_never_runs_cargo_for_js_targets() {
+        let ws = tmp("node");
+        std::fs::write(ws.join("package.json"), "{\"scripts\": {\"test\": \"node --test\"}}").unwrap();
+        std::fs::write(ws.join("calc.mjs"), "export const add = (a, b) => a + b;\n").unwrap();
+        std::fs::create_dir_all(ws.join("test")).unwrap();
+        std::fs::write(ws.join("test/calc.test.mjs"), "import { add } from '../calc.mjs';\n").unwrap();
+        std::fs::write(ws.join("test/calc.test.cjs"), "const { add } = require('../calc.cjs');\n").unwrap();
+        let (pfx, cmd) = select_test_command(&ws, "calc.mjs", None).unwrap();
+        assert_eq!(pfx, "");
+        assert!(cmd.starts_with("node --test") && cmd.contains("calc.test.mjs") && cmd.contains("calc.test.cjs"), "{cmd}");
+
+        // Mixed monorepo: a JS target with no covering tests (or a path that does not exist) is
+        // still a JS run, never `cargo test`.
+        let mono = tmp("mono");
+        std::fs::write(mono.join("Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::create_dir_all(mono.join("web/src")).unwrap();
+        std::fs::write(mono.join("web/package.json"), "{\"devDependencies\": {\"vitest\": \"1\"}}").unwrap();
+        std::fs::write(mono.join("web/src/foo.ts"), "export const foo = 1;\n").unwrap();
+        for target in ["web/src/foo.ts", "web/src/missing.ts"] {
+            let (pfx, cmd) = select_test_command(&mono, target, None).unwrap();
+            assert_eq!(pfx, "web/", "{target}");
+            assert!(cmd.starts_with("npx --no-install vitest run"), "{target}: {cmd}");
+        }
+    }
+
+    #[test]
+    fn focus_changed_says_when_every_error_is_in_an_untouched_file() {
+        let ws = tmp("focus");
+        std::fs::write(ws.join("old.rs"), "fn old() {\n    let x: i32 = \"bad\";\n}\n").unwrap();
+        let raw = "error[E0308]: mismatched types\n --> old.rs:2:18\n  |\n2 |     let x: i32 = \"bad\";\n  |                  ^^^^^ expected `i32`, found `&str`\n";
+        let diags = parse_diags(raw, "");
+        let out = render_diags_focused(&ws, &diags, "cargo check", 0.1, false, true);
+        assert!(out.contains("(0 errors in changed files; showing 1 error(s) in untouched files)"), "{out}");
+        // Without `focus` there is nothing to explain.
+        assert!(!render_diags_focused(&ws, &diags, "cargo check", 0.1, false, false).contains("0 errors in changed files"));
+    }
+
+    #[test]
+    fn finished_background_jobs_are_listed_as_ready_and_keep_their_options() {
+        let ws = tmp("jobs");
+        // `wait: 0` parks the job at once; it finishes on its own right after.
+        let first = check(&ws, Some("cargo --version"), 60, CheckOpts { wait: Some(0), raw: true, ..Default::default() }).unwrap();
+        let id = first.split("job ").nth(1).and_then(|s| s.split(|c: char| !(c.is_alphanumeric() || c == '-')).next()).expect("parked job id").to_string();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut listing = String::new();
+        while Instant::now() < deadline {
+            listing = check(&ws, None, 60, CheckOpts { action: Some("list".into()), ..Default::default() }).unwrap();
+            if listing.contains(&format!("{id}:")) && listing.contains("done, ready to collect") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let line = listing.lines().find(|l| l.contains(&format!("{id}:"))).unwrap_or_default();
+        assert!(line.contains("done, ready to collect") && !line.contains("running"), "{listing}");
+        // Collecting the result still works after being listed, and `raw` from the first call stuck.
+        let got = check(&ws, None, 60, CheckOpts { job: Some(id), ..Default::default() }).unwrap();
+        assert!(got.contains("exit 0"), "raw output kept: {got}");
+    }
 }

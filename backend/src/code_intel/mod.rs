@@ -54,7 +54,7 @@ pub use doc::line_hash;
 #[allow(unused_imports)]
 pub use edit::{ast, create, edit_batch, edit_batch_opts, hashline_edit, patch_edit, patch_edit_opts};
 #[allow(unused_imports)]
-pub use git::{git_op, GitOpts};
+pub use git::{git_op, is_read_only_git, GitOpts};
 #[allow(unused_imports)]
 pub use patch::{apply_patch, apply_patch_opts, apply_staged};
 #[allow(unused_imports)]
@@ -64,7 +64,7 @@ pub use search::{search, search_many, SearchOpts};
 #[allow(unused_imports)]
 pub use symbols::{lang_for, outline, repo_map, symbol_op, symbols, Lang, Sym};
 #[allow(unused_imports)]
-pub use util::{resolve, set_path_provider};
+pub use util::{add_read_dir, resolve, set_path_provider};
 #[allow(unused_imports)]
 pub use view::{split_view_spec, view, view_many, view_many_with_opts, view_with_opts, ViewOpts};
 #[allow(unused_imports)]
@@ -74,12 +74,13 @@ pub use xref::xref;
 /// per-turn "schema" cost of the vx tools).
 pub const AGENT_HINT: &str = r##"Vireo `vx`: token-lean code tools (MCP `mcp__vx__*`, load via ToolSearch if deferred; or `vx` on PATH). Prefer them over cat/rg/sed/Python scripts.
 - map [query] [--dir D] · outline <file...> · view <file> [Symbol|@line|A..B C..D] (fold:true collapses fn bodies; specs supports `a.rs:10..30`, `b.rs?outline`, `c.rs?fold`) · search <regex> (or `queries: [...]` in parallel) [path] [-g G] [-C N] [-F] [-l]
-- xref <symbol> [def|refs|callers|callees|impact] · git [status|diff|blame|log] (anchored live lines) · explore {steps:[...]} (run map/search/view/xref/git concurrently in 1 call)
+- xref <symbol> [def|refs|callers|callees|impact] · git [status|diff|blame|log|show|stash] (anchored live lines; `diff stat:true`; stash push/pop/apply/drop mutate) · explore {steps:[...]} (read-only map/search/view/xref/git in 1 call; budget shared fairly, cut steps are named)
+- `allow_outside:true` on search/view reads an absolute path outside the workspace (read-only; also `VX_READ_DIRS` / `--allow-dir`); writes never leave the workspace.
 - edit <file> A[..B] [--insert-after|--insert-before|--delete]: plain line numbers (and `@rN` revisions or `N#hh` hashes) auto-relocate via session journal! Also {path, old_text, new_text} | {path, symbol, new_text} | {edits:[...], partial?} | {path, patch}
 - replace <old> <new> [path] [-g G] [-r] [--dry-run] [--expected N] (MCP: `rules: [{old, new, regex?}]`)
 - apply [--file F] [--partial]: atomic multi-file patch. On partial failure, valid hunks stage under `patch_id` — retry only failed hunks with `{patch_id, fix: {"7": "..."}, drop: [...]}`.
 - undo [steps] [path] (atomic rollback of last vx edit/apply/replace/ast/create) · symbol · create · ast '<pat>' [inside|has|not|kind] [-r '<rewrite>' [--dry-run stages patch_id]]
-- check [cmd...] (focus:"changed" | test_for:"file|sym" | action:"list"|"cancel") · release [status|preflight|notes|bump|draft|publish|verify]
+- check [cmd...] (focus:"changed" | test_for:"file|sym" | action:"list"|"cancel") · release [status|preflight|notes|bump|draft|publish|verify|body] (`verify` says pending until CI/the release finishes)
 Lines `N|code` in view/search/git are implicitly hash-bound to `@rN` in the session journal, so plain line numbers auto-relocate safely across edits without re-reading. `vx help` has details."##;
 
 fn s<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
@@ -144,16 +145,20 @@ fn run_op_inner(ws: &Path, op: &str, a: &Value) -> Result<String, String> {
                 let mut parts = Vec::new();
                 for spec in specs.iter().filter_map(|v| v.as_str()) {
                     let spec = split_view_spec(spec).0;
-                    parts.push(outline(ws, spec, cwd.as_deref()).unwrap_or_else(|e| format!("# {spec}: {e}")));
+                    parts.push(
+                        symbols::outline_budget_ext(ws, spec, cwd.as_deref(), util::output_budget(), allow_outside(a))
+                            .unwrap_or_else(|e| format!("# {spec}: {e}")),
+                    );
                 }
                 return Ok(parts.join("\n"));
             }
-            outline(ws, need("path")?, cwd.as_deref())
+            symbols::outline_budget_ext(ws, need("path")?, cwd.as_deref(), util::output_budget(), allow_outside(a))
         }
         "view" => {
             let vopts = ViewOpts {
                 fold: a["fold"].as_bool().unwrap_or(false),
                 hashes: a["hashes"].as_bool().unwrap_or(false),
+                allow_outside: allow_outside(a),
             };
             if let Some(specs) = a.get("specs").and_then(|v| v.as_array()) {
                 let list: Vec<String> = specs
@@ -188,6 +193,7 @@ fn run_op_inner(ws: &Path, op: &str, a: &Value) -> Result<String, String> {
                 files_only: a["files_only"].as_bool().unwrap_or(false),
                 limit: a["limit"].as_u64().unwrap_or(80) as usize,
                 hashes: a["hashes"].as_bool().unwrap_or(false),
+                allow_outside: allow_outside(a),
             };
             if let Some(arr) = a.get("queries").and_then(|v| v.as_array()).filter(|l| !l.is_empty()) {
                 let mut specs: Vec<(String, SearchOpts)> = Vec::with_capacity(arr.len());
@@ -221,6 +227,9 @@ fn run_op_inner(ws: &Path, op: &str, a: &Value) -> Result<String, String> {
                         }
                         if let Some(l) = iv["limit"].as_u64() {
                             o.limit = l as usize;
+                        }
+                        if iv["allow_outside"].as_bool().or_else(|| iv["external"].as_bool()) == Some(true) {
+                            o.allow_outside = true;
                         }
                         specs.push((q.to_string(), o));
                     } else {
@@ -395,19 +404,7 @@ fn run_op_inner(ws: &Path, op: &str, a: &Value) -> Result<String, String> {
             cwd.as_deref(),
             a["limit"].as_u64().unwrap_or(80) as usize,
         ),
-        "git" => git_op(
-            ws,
-            s(a, "action").unwrap_or("status"),
-            &GitOpts {
-                path: s(a, "path").map(str::to_string),
-                target: s(a, "target").map(str::to_string),
-                base: s(a, "base").map(str::to_string),
-                staged: a["staged"].as_bool().unwrap_or(false),
-                stat: a["stat"].as_bool().unwrap_or(false),
-                limit: a["limit"].as_u64().unwrap_or(15) as usize,
-            },
-            cwd.as_deref(),
-        ),
+        "git" => git_op(ws, s(a, "action").unwrap_or("status"), &git_opts(a), cwd.as_deref()),
         "undo" => journal::undo(
             ws,
             a["steps"].as_u64().unwrap_or(1) as usize,
@@ -423,7 +420,9 @@ fn run_op_inner(ws: &Path, op: &str, a: &Value) -> Result<String, String> {
 }
 
 /// Compound 1-turn read-only exploration: runs `map`, `outline`, `view`, `search`, `xref`, `git`,
-/// and read-only `ast` steps concurrently under a fairly split `output_budget()`.
+/// and read-only `ast` steps concurrently. Every worker gets a generous working budget; the
+/// results are then assembled by max-min fair water-filling over their real lengths, so an early
+/// large `map` can never starve later `search`/`view` steps and no step is silently dropped.
 fn run_explore(ws: &Path, args: &Value, cwd: Option<&Path>) -> Result<String, String> {
     let steps = args
         .get("steps")
@@ -434,7 +433,7 @@ fn run_explore(ws: &Path, args: &Value, cwd: Option<&Path>) -> Result<String, St
         return Err("explore accepts at most 12 steps per call".into());
     }
     let total_budget = util::output_budget();
-    let per_budget = (total_budget / steps.len()).max(1_000);
+    let multi = steps.len() > 1;
     let cwd_str = cwd.map(|p| p.to_string_lossy().to_string());
 
     let results: Vec<(String, Result<String, String>)> = std::thread::scope(|scope| {
@@ -459,6 +458,9 @@ fn run_explore(ws: &Path, args: &Value, cwd: Option<&Path>) -> Result<String, St
                     raw_op
                 };
                 let label = format!("step {} ({})", idx + 1, if op.is_empty() { "?" } else { &op });
+                // Working budget: a worker may produce up to the whole budget (assembly shares it
+                // fairly); a lone-ish `map` is kept to 3/4 so its siblings always have room.
+                let work = if op == "map" && multi { (total_budget * 3 / 4).max(2_500) } else { total_budget };
                 scope.spawn(move || {
                     let allowed = matches!(op.as_str(), "map" | "outline" | "view" | "search" | "xref" | "git")
                         || (op == "ast" && step_val.get("rewrite").and_then(|v| v.as_str()).is_none_or(|r| r.is_empty()));
@@ -466,10 +468,14 @@ fn run_explore(ws: &Path, args: &Value, cwd: Option<&Path>) -> Result<String, St
                         return (label, Err(format!("explore only allows read-only ops (map|outline|view|search|xref|git|ast); got `{op}`")));
                     }
                     let res = match op.as_str() {
+                        "map" => {
+                            let aliased = with_aliases("map", &step_val);
+                            symbols::repo_map_budget(ws, s(&aliased, "query"), s(&aliased, "dir"), work)
+                        }
                         "outline" => {
                             let aliased = with_aliases("outline", &step_val);
                             match s(&aliased, "path") {
-                                Some(p) => symbols::outline_budget(ws, p, cwd, per_budget),
+                                Some(p) => symbols::outline_budget_ext(ws, p, cwd, work, allow_outside(&aliased)),
                                 None => Err("missing `path`".into()),
                             }
                         }
@@ -478,9 +484,10 @@ fn run_explore(ws: &Path, args: &Value, cwd: Option<&Path>) -> Result<String, St
                             let vopts = ViewOpts {
                                 fold: aliased["fold"].as_bool().unwrap_or(false),
                                 hashes: aliased["hashes"].as_bool().unwrap_or(false),
+                                allow_outside: allow_outside(&aliased),
                             };
                             match s(&aliased, "path") {
-                                Some(p) => view::view_budget(ws, p, s(&aliased, "target"), cwd, view::MAX_VIEW_LINES, per_budget, vopts),
+                                Some(p) => view::view_budget(ws, p, s(&aliased, "target"), cwd, view::MAX_VIEW_LINES, work, vopts),
                                 None => run_op_inner(ws, "view", &aliased),
                             }
                         }
@@ -498,8 +505,9 @@ fn run_explore(ws: &Path, args: &Value, cwd: Option<&Path>) -> Result<String, St
                                         files_only: aliased["files_only"].as_bool().unwrap_or(false),
                                         limit: aliased["limit"].as_u64().unwrap_or(40) as usize,
                                         hashes: aliased["hashes"].as_bool().unwrap_or(false),
+                                        allow_outside: allow_outside(&aliased),
                                     };
-                                    search::search_budget(ws, q, &o, per_budget)
+                                    search::search_budget(ws, q, &o, work)
                                 }
                                 None => Err("missing `query`".into()),
                             }
@@ -514,27 +522,24 @@ fn run_explore(ws: &Path, args: &Value, cwd: Option<&Path>) -> Result<String, St
                                     s(&aliased, "path"),
                                     cwd,
                                     aliased["limit"].as_u64().unwrap_or(40) as usize,
-                                    per_budget,
+                                    work,
                                 ),
                                 None => Err("missing `symbol`".into()),
                             }
                         }
                         "git" => {
-                            let aliased = with_aliases("git", &step_val);
-                            git::git_op_budget(
-                                ws,
-                                s(&aliased, "action").unwrap_or("status"),
-                                &GitOpts {
-                                    path: s(&aliased, "path").map(str::to_string),
-                                    target: s(&aliased, "target").map(str::to_string),
-                                    base: s(&aliased, "base").map(str::to_string),
-                                    staged: aliased["staged"].as_bool().unwrap_or(false),
-                                    stat: aliased["stat"].as_bool().unwrap_or(false),
-                                    limit: aliased["limit"].as_u64().unwrap_or(15) as usize,
-                                },
-                                cwd,
-                                per_budget,
-                            )
+                            // In a step `op` names the step's operation, so it is not the `subcommand` alias.
+                            let mut git_step = step_val.clone();
+                            if let Some(o) = git_step.as_object_mut() {
+                                o.remove("op");
+                            }
+                            let aliased = with_aliases("git", &git_step);
+                            let action = s(&aliased, "action").unwrap_or("status");
+                            if !git::is_read_only_git(action, s(&aliased, "subcommand")) {
+                                Err(format!("explore only allows read-only git ops (status|diff|blame|log|show|stash list/show); got `{action}`"))
+                            } else {
+                                git::git_op_budget(ws, action, &git_opts(&aliased), cwd, work)
+                            }
                         }
                         _ => run_op_inner(ws, &op, &step_val),
                     };
@@ -548,39 +553,51 @@ fn run_explore(ws: &Path, args: &Value, cwd: Option<&Path>) -> Result<String, St
             .collect()
     });
 
-    let mut out = String::new();
-    let total = results.len();
-    for (idx, (label, res)) in results.into_iter().enumerate() {
-        if idx > 0 && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let rem_budget = total_budget.saturating_sub(out.len());
-        if rem_budget < 250 {
-            out.push_str(&format!("…[{} remaining step(s) omitted due to output budget]\n", total - idx));
-            break;
-        }
-        out.push_str(&format!("=== {label} ===\n"));
-        let body = match res {
-            Ok(t) => t,
-            Err(e) => format!("Error: {e}\n"),
-        };
-        let slice = (total_budget.saturating_sub(out.len()) / (total - idx)).max(600).min(total_budget.saturating_sub(out.len()));
-        if body.len() <= slice {
-            out.push_str(&body);
-        } else {
-            let mut used = 0usize;
-            for line in body.lines() {
-                if used > 0 && used + line.len() + 48 > slice {
-                    break;
-                }
-                out.push_str(line);
-                out.push('\n');
-                used += line.len() + 1;
-            }
-            out.push_str("…[step truncated to fit explore budget]\n");
-        }
+    let labels: Vec<String> = results.iter().map(|(l, _)| l.clone()).collect();
+    let parts: Vec<(String, String)> = results
+        .into_iter()
+        .map(|(label, res)| {
+            let body = match res {
+                Ok(t) => t,
+                Err(e) => format!("Error: {e}\n"),
+            };
+            (format!("=== {label} ===\n"), body)
+        })
+        .collect();
+    let (mut out, clipped) = util::assemble_fair(&parts, total_budget, &|i, shown, all| {
+        format!("…[{} truncated: showed {shown}/{all} lines; re-run this step alone or narrow scope]\n", labels[i])
+    });
+    let mut cut: Vec<usize> = (0..parts.len())
+        .filter(|i| clipped.contains(i) || util::looks_truncated(&parts[*i].1))
+        .collect();
+    cut.sort_unstable();
+    if !cut.is_empty() {
+        let names: Vec<&str> = cut.iter().map(|i| labels[*i].as_str()).collect();
+        out.push_str(&format!(
+            "⚠ explore budget cut: {} — re-run cut step(s) individually for full output.\n",
+            names.join(", ")
+        ));
     }
     Ok(out)
+}
+
+/// `allow_outside` (alias `external`): read-only access to absolute paths outside the workspace.
+fn allow_outside(a: &Value) -> bool {
+    a["allow_outside"].as_bool().or_else(|| a["external"].as_bool()).unwrap_or(false)
+}
+
+fn git_opts(a: &Value) -> GitOpts {
+    GitOpts {
+        path: s(a, "path").map(str::to_string),
+        target: s(a, "target").map(str::to_string),
+        base: s(a, "base").map(str::to_string),
+        staged: a["staged"].as_bool().unwrap_or(false),
+        stat: a["stat"].as_bool().unwrap_or(false),
+        limit: a["limit"].as_u64().unwrap_or(15) as usize,
+        subcommand: s(a, "subcommand").map(str::to_string),
+        message: s(a, "message").map(str::to_string),
+        include_untracked: a["include_untracked"].as_bool().unwrap_or(false),
+    }
 }
 
 /// Convenience for callers that want a plain string (errors prefixed with `Error:`).
@@ -603,9 +620,19 @@ pub fn describe() -> Value {
 fn with_aliases(op: &str, a: &Value) -> Value {
     let Some(obj) = a.as_object() else { return a.clone() };
     let table: &[(&str, &[&str])] = match op {
-        "outline" => &[("path", &["file_path", "filePath", "file"])],
-        "view" => &[("path", &["file_path", "filePath", "file"]), ("target", &["range", "lines", "symbol"])],
-        "search" => &[("query", &["pattern", "regex", "q"]), ("glob", &["include"]), ("path", &["dir", "directory"])],
+        "outline" => &[("path", &["file_path", "filePath", "file"]), ("allow_outside", &["external"])],
+        "view" => &[
+            ("path", &["file_path", "filePath", "file"]),
+            ("target", &["range", "lines", "symbol"]),
+            ("allow_outside", &["external"]),
+        ],
+        "search" => &[
+            ("query", &["pattern", "regex", "q"]),
+            ("glob", &["include"]),
+            ("path", &["dir", "directory"]),
+            ("limit", &["count", "max"]),
+            ("allow_outside", &["external"]),
+        ],
         "map" => &[("dir", &["path"])],
         "edit" => &[
             ("path", &["file_path", "filePath", "file"]),
@@ -627,9 +654,25 @@ fn with_aliases(op: &str, a: &Value) -> Value {
         "ast" => &[("pattern", &["query"]), ("rewrite", &["replacement"]), ("lang", &["language"])],
         "apply" => &[("patch", &["input", "diff"])],
         "check" => &[("cmd", &["command"])],
-        "release" => &[("action", &["command", "subcommand"]), ("version", &["bump", "target"])],
+        "release" => &[
+            ("action", &["command", "subcommand"]),
+            ("version", &["bump", "target", "hint"]),
+            ("notes_file", &["notes", "file", "notesFile"]),
+            ("only", &["files"]),
+            ("skip_tests", &["no_tests", "skipTests"]),
+            ("dry_run", &["dryRun"]),
+            ("no_push", &["noPush"]),
+        ],
         "xref" => &[("symbol", &["name", "query"]), ("path", &["file_path", "filePath", "file", "dir"])],
-        "git" => &[("action", &["command", "subcommand"]), ("path", &["file_path", "filePath", "file"]), ("target", &["range", "lines", "symbol"])],
+        // `subcommand` is the stash sub-op (list|show|push|pop|apply|drop), not an alias of `action`.
+        "git" => &[
+            ("action", &["command"]),
+            ("path", &["file_path", "filePath", "file"]),
+            ("target", &["range", "lines", "symbol"]),
+            ("limit", &["count", "n", "max", "max_count"]),
+            ("base", &["ref", "commit", "rev", "revision", "branch"]),
+            ("subcommand", &["op"]),
+        ],
         "undo" => &[("path", &["file_path", "filePath", "file"])],
         _ => &[],
     };

@@ -3,10 +3,10 @@
 
 use std::path::Path;
 
-use super::doc::{hl, plain_line, read_doc_smart, Doc};
+use super::doc::{hl, plain_line, read_doc_ext, Doc};
 use super::journal;
-use super::symbols::{enclosing_symbol, find_symbol, lang_for, outline_budget, qualified, symbols, Lang, Sym};
-use super::util::output_budget;
+use super::symbols::{enclosing_symbol, find_symbol, lang_for, outline_budget_ext, qualified, symbols, Lang, Sym};
+use super::util::{is_external_note, output_budget, water_fill_budgets};
 
 pub(crate) const MAX_VIEW_LINES: usize = 500;
 /// One minified/generated line must not eat the whole budget (the hash stays that of the full line).
@@ -16,6 +16,16 @@ const MAX_LINE_CHARS: usize = 2_000;
 pub struct ViewOpts {
     pub fold: bool,
     pub hashes: bool,
+    /// Read-only access to an absolute path outside the workspace (`allow_outside` / `external`).
+    pub allow_outside: bool,
+}
+
+/// `code` without a trailing `// comment` (left alone when quotes make the `//` ambiguous).
+fn strip_line_comment(s: &str) -> &str {
+    match s.find("//") {
+        Some(p) if !s[..p].contains(['"', '\'']) => s[..p].trim_end(),
+        _ => s.trim_end(),
+    }
 }
 
 pub(crate) fn use_explicit_hashes(explicit: bool) -> bool {
@@ -187,7 +197,7 @@ fn compute_folds(rel: &str, doc: &Doc, from: usize, to: usize) -> Vec<(usize, us
         }
         // Advance to the end of a multi-line signature (line containing `{`, `=>`, or `:` for Python).
         let mut body_open = sig_row;
-        let max_sig = (sig_row + 8).min(s.end);
+        let max_sig = (sig_row + 16).min(s.end);
         while body_open < max_sig {
             let l = &doc.lines[body_open];
             let found = if lang == Lang::Py {
@@ -236,7 +246,8 @@ pub(crate) fn view_budget(
     let target = target.map(str::trim).filter(|t| !t.is_empty());
     let (path, inline) = split_view_spec(path);
     let target = target.or(inline);
-    let (full, rel, doc, note) = read_doc_smart(ws, path, cwd)?;
+    let (full, rel, doc, note) = read_doc_ext(ws, path, cwd, opts.allow_outside)?;
+    let external = note.as_deref().is_some_and(is_external_note);
     let prefix = note.map(|n| format!("{n}\n")).unwrap_or_default();
     let n = doc.lines.len();
     if n == 0 {
@@ -272,7 +283,7 @@ pub(crate) fn view_budget(
         let mut shown = 0usize;
         while i <= to {
             let (line_text, next_i) = if let Some(&(_, fn_end, fn_start)) = folds.iter().find(|&&(open, _, _)| open == i) {
-                let raw = doc.lines[i].trim_end();
+                let raw = strip_line_comment(&doc.lines[i]);
                 let collapsed = if raw.ends_with('{') {
                     format!("{raw} … }} // lines {}..{} ({} lines)", fn_start + 1, fn_end + 1, fn_end - fn_start + 1)
                 } else {
@@ -289,11 +300,12 @@ pub(crate) fn view_budget(
             };
             if shown >= max_lines || (shown > 0 && body.len() + line_text.len() + 120 > line_budget) {
                 body.push_str(&format!(
-                    "…[{} more lines; continue with {}:{}..{}]\n",
+                    "…[{} more lines; continue with {}:{}..{}{}]\n",
                     to + 1 - i,
                     rel,
                     i + 1,
-                    to + 1
+                    to + 1,
+                    if opts.fold { "?fold" } else { "" }
                 ));
                 if label.is_none() {
                     let rem = body_budget.saturating_sub(body.len());
@@ -307,7 +319,7 @@ pub(crate) fn view_budget(
             shown += 1;
             i = next_i;
         }
-        let rev_tag = journal::note_shown(&full, &doc, &shown_rows)
+        let rev_tag = if external { None } else { journal::note_shown(&full, &doc, &shown_rows) }
             .map(|r| format!(" @r{r}"))
             .unwrap_or_default();
         let header = match &label {
@@ -344,7 +356,7 @@ pub(crate) fn view_budget(
             shown += 1;
         }
     }
-    let rev_tag = journal::note_shown(&full, &doc, &shown_rows)
+    let rev_tag = if external { None } else { journal::note_shown(&full, &doc, &shown_rows) }
         .map(|r| format!(" @r{r}"))
         .unwrap_or_default();
     Ok(format!("{prefix}# {rel}{rev_tag} ({n} lines, {} sections)\n{body}", sections.len()))
@@ -370,39 +382,43 @@ pub fn view_many(ws: &Path, specs: &[String], cwd: Option<&Path>) -> Result<Stri
     view_many_with_opts(ws, specs, cwd, ViewOpts::default())
 }
 
-/// Batch view multiple `file[:target][?outline|?fold]` specs in one call. One byte/line budget is
-/// shared fairly: each file gets an equal slice of what is left (unused slack flows to later files).
+/// Batch view multiple `file[:target][?outline|?fold]` specs in one call. Every spec is measured
+/// at the full budget, then the byte budget is split max-min fairly (water-filling): small files
+/// keep all they need and the slack goes to the big ones, whatever their order. Only files over
+/// their share are re-rendered, so their continuation hints stay exact.
 pub fn view_many_with_opts(ws: &Path, specs: &[String], cwd: Option<&Path>, opts: ViewOpts) -> Result<String, String> {
     if specs.is_empty() {
         return Err("no files specified".into());
     }
     let total_budget = output_budget();
-    let mut out = String::new();
-    let mut lines_used = 0usize;
-    for (idx, raw) in specs.iter().enumerate() {
-        let left = specs.len() - idx;
-        let bytes_left = total_budget.saturating_sub(out.len());
-        if bytes_left < 500 {
-            let names: Vec<&str> = specs[idx..].iter().map(|s| split_view_spec(s).0).collect();
-            out.push_str(&format!("…[{} more file(s) omitted: {}; view them individually]\n", left, names.join(", ")));
-            break;
-        }
-        let max_bytes = (bytes_left / left).max(1_200).min(bytes_left);
-        let max_lines = (MAX_VIEW_LINES.saturating_sub(lines_used) / left).max(25);
+    let render = |raw: &str, max_bytes: usize, max_lines: usize| -> String {
         // Support inline `?outline` and `?fold` modifiers inside batch specs!
         let (clean_spec, mode) = match raw.trim().rsplit_once('?') {
             Some((head, m @ ("outline" | "fold"))) => (head, Some(m)),
             _ => (raw.trim(), None),
         };
         let (p, t) = split_view_spec(clean_spec);
-        let chunk = if mode == Some("outline") {
-            outline_budget(ws, p, cwd, max_bytes).unwrap_or_else(|e| format!("# {raw}: {e}\n"))
+        if mode == Some("outline") {
+            outline_budget_ext(ws, p, cwd, max_bytes, opts.allow_outside).unwrap_or_else(|e| format!("# {raw}: {e}\n"))
         } else {
             let item_opts = ViewOpts { fold: opts.fold || mode == Some("fold"), ..opts };
             view_budget(ws, p, t, cwd, max_lines, max_bytes, item_opts).unwrap_or_else(|e| format!("# {raw}: {e}\n"))
-        };
-        lines_used += chunk.lines().count();
-        if idx > 0 && !out.ends_with('\n') {
+        }
+    };
+    let mut chunks: Vec<String> = specs.iter().map(|raw| render(raw, total_budget, MAX_VIEW_LINES)).collect();
+    let lens: Vec<usize> = chunks.iter().map(|c| c.len() + 1).collect();
+    let allocs = water_fill_budgets(&lens, total_budget, 1_200);
+    let cut: Vec<usize> = (0..specs.len()).filter(|&i| lens[i] > allocs[i]).collect();
+    if !cut.is_empty() {
+        let kept_lines: usize = (0..specs.len()).filter(|i| !cut.contains(i)).map(|i| chunks[i].lines().count()).sum();
+        let max_lines = (MAX_VIEW_LINES.saturating_sub(kept_lines) / cut.len()).max(25);
+        for &i in &cut {
+            chunks[i] = render(&specs[i], allocs[i], max_lines);
+        }
+    }
+    let mut out = String::new();
+    for chunk in chunks {
+        if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
         out.push_str(&chunk);

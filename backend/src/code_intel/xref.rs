@@ -64,6 +64,40 @@ fn split_sym_query(q: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Does the module path `a::b::c` (or `a.b.c`) in a qualified query name this file? Its last
+/// segment must be the file stem (or, for `mod.rs` / `lib.rs` / `main.rs` / `index.*`, the folder),
+/// and the earlier ones the folders above it, in order (`crate` / `self` / `super` are skipped).
+fn path_matches_module(rel: &str, module: &str) -> bool {
+    let segs: Vec<&str> = module
+        .split([':', '.'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !matches!(*s, "crate" | "self" | "super"))
+        .collect();
+    let Some((last, earlier)) = segs.split_last() else { return false };
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    let file = parts.pop().unwrap_or("");
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let hub = matches!(stem, "mod" | "lib" | "main" | "index" | "__init__");
+    if hub {
+        // `a::b` names the folder `a/b/` that holds mod.rs.
+        match parts.pop() {
+            Some(dir) if dir.eq_ignore_ascii_case(last) => {}
+            _ => return false,
+        }
+    } else if !stem.eq_ignore_ascii_case(last) {
+        return false;
+    }
+    // The remaining leading segments must be folders above, in order (gaps allowed).
+    let mut idx = parts.len();
+    for seg in earlier.iter().rev() {
+        match parts[..idx].iter().rposition(|p| p.eq_ignore_ascii_case(seg)) {
+            Some(i) => idx = i,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// Find definitions matching `query` across the workspace index.
 fn find_defs<'a>(entries: &'a [IndexedFile], query: &str, scope_rel: Option<&str>) -> Vec<(&'a str, &'a Sym)> {
     let (want_cont, leaf) = split_sym_query(query);
@@ -81,9 +115,7 @@ fn find_defs<'a>(entries: &'a [IndexedFile], query: &str, scope_rel: Option<&str
         }
         for s in &e.syms {
             let cont_ok = want_cont.map_or(true, |c| {
-                s.container
-                    .as_deref()
-                    .is_some_and(|sc| sc.eq_ignore_ascii_case(c))
+                s.container.as_deref().is_some_and(|sc| sc.eq_ignore_ascii_case(c)) || path_matches_module(&e.rel, c)
             });
             if !cont_ok {
                 continue;
@@ -214,7 +246,36 @@ fn is_def_node(node: Node) -> bool {
             .is_some_and(|n| n.id() == node.id())
 }
 
-fn classify_ref(node: Node, is_test_ctx: bool) -> RefKind {
+/// The identifier a callee expression actually names: `obj.method` -> `method`, `a::b::c` -> `c`.
+/// Returns the callee itself when it is not a member / path expression.
+fn callee_leaf(c: Node) -> Node {
+    let mut cur = c;
+    loop {
+        let next = match cur.kind() {
+            "field_expression" | "selector_expression" => cur.child_by_field_name("field"),
+            "member_expression" => cur.child_by_field_name("property"),
+            "attribute" => cur.child_by_field_name("attribute"),
+            "scoped_identifier" | "qualified_identifier" | "scoped_type_identifier" | "member_access_expression" => {
+                cur.child_by_field_name("name")
+            }
+            "generic_function" => cur.child_by_field_name("function"),
+            _ => None,
+        };
+        match next {
+            Some(n) => cur = n,
+            None => return cur,
+        }
+    }
+}
+
+/// A node inside a call's callee that is not the called name (the receiver `obj` of `obj.m()`, the
+/// path prefix `Foo` of `Foo::new()`): a type when it looks like one, else a plain reference.
+fn callee_prefix_kind(node: Node, src: &[u8]) -> RefKind {
+    let upper = node.utf8_text(src).ok().and_then(|t| t.chars().next()).is_some_and(char::is_uppercase);
+    if node.kind() == "type_identifier" || upper { RefKind::Type } else { RefKind::Ref }
+}
+
+fn classify_ref(node: Node, is_test_ctx: bool, src: &[u8]) -> RefKind {
     // Walk up a few ancestors to see how this identifier is used.
     let mut cur = node;
     for depth in 0..4 {
@@ -253,18 +314,23 @@ fn classify_ref(node: Node, is_test_ctx: bool) -> RefKind {
                 | "scoped_call_expression"
         ) {
             // Check whether our node is in the callee position (not an argument).
-            let in_callee = p
+            let callee = p
                 .child_by_field_name("function")
                 .or_else(|| p.child_by_field_name("method"))
                 .or_else(|| p.child_by_field_name("name"))
                 .or_else(|| p.child_by_field_name("constructor"))
                 .or_else(|| p.child_by_field_name("macro"))
                 .or_else(|| p.named_child(0))
-                .is_some_and(|c| {
-                    node.start_byte() >= c.start_byte() && node.end_byte() <= c.end_byte()
-                });
-            if in_callee {
-                return if is_test_ctx { RefKind::Test } else { RefKind::Call };
+                .filter(|c| node.start_byte() >= c.start_byte() && node.end_byte() <= c.end_byte());
+            if let Some(c) = callee {
+                // Only the name being called is the call: not `Foo` in `Foo::new()` nor `T` in
+                // `f::<T>()`. When the callee has an unfamiliar shape, keep calling it a call.
+                let leaf = callee_leaf(c);
+                let known_shape = leaf.id() != c.id() || is_ident_node(c.kind());
+                if !known_shape || leaf.id() == node.id() {
+                    return if is_test_ctx { RefKind::Test } else { RefKind::Call };
+                }
+                return callee_prefix_kind(node, src);
             }
         }
         if depth == 0
@@ -282,7 +348,15 @@ fn classify_ref(node: Node, is_test_ctx: bool) -> RefKind {
                     .named_child(0)
                     .is_some_and(|c| p.start_byte() >= c.start_byte() && p.end_byte() <= c.end_byte())
                 {
-                    return if is_test_ctx { RefKind::Test } else { RefKind::Call };
+                    // `obj.method()`: the accessed name is the call; the receiver `obj` is not.
+                    let accessed = callee_leaf(p);
+                    return if accessed.id() != node.id() && accessed.id() != p.id() {
+                        callee_prefix_kind(node, src)
+                    } else if is_test_ctx {
+                        RefKind::Test
+                    } else {
+                        RefKind::Call
+                    };
                 }
             }
             return RefKind::Field;
@@ -358,10 +432,12 @@ fn scan_file_refs(rel: &str, full: &Path, leaf: &str, want_cont: Option<&str>, c
                 if tok == leaf && !is_def_node(node) {
                     // Optional container check (`Foo::bar` -> check parent text mentions `Foo`).
                     if let Some(c) = want_cont {
+                        // `a::b::leaf` / `a.leaf`: the nearest qualifier is what the call site spells.
+                        let near = c.rsplit([':', '.']).find(|s| !s.is_empty()).unwrap_or(c);
                         let parent_ok = node
                             .parent()
                             .and_then(|p| p.utf8_text(src).ok())
-                            .is_some_and(|pt| pt.contains(c));
+                            .is_some_and(|pt| pt.contains(near));
                         if !parent_ok {
                             continue;
                         }
@@ -369,7 +445,7 @@ fn scan_file_refs(rel: &str, full: &Path, leaf: &str, want_cont: Option<&str>, c
                     let row0 = node.start_position().row;
                     let enc = enclosing_symbol(&syms, row0);
                     let in_test = is_test_symbol(rel, enc, &doc);
-                    let rkind = classify_ref(node, in_test);
+                    let rkind = classify_ref(node, in_test, src);
                     if callers_only && !matches!(rkind, RefKind::Call | RefKind::Test) {
                         continue;
                     }
@@ -654,6 +730,7 @@ pub(crate) fn xref_budget(
                 return Ok(format!("No definitions found for `{symbol}`."));
             }
             let explicit_hashes = use_explicit_hashes(false);
+            let total_defs = defs.len();
             let mut out = format!("# Definitions of `{symbol}` ({} found)\n", defs.len());
             let mut by_file: BTreeMap<&str, Vec<&Sym>> = BTreeMap::new();
             for (rel, sym) in defs {
@@ -671,13 +748,13 @@ pub(crate) fn xref_budget(
                     .unwrap_or_default();
                 let header = format!("# {rel}{rev_tag}\n");
                 if out.len() + header.len() + 100 > budget {
-                    out.push_str("…[budget reached; narrow with `path`]\n");
+                    out.push_str(&format!("…[+{} more definition(s) omitted; narrow with `path`]\n", total_defs - shown));
                     break;
                 }
                 out.push_str(&header);
                 for s in syms {
                     if shown >= limit || out.len() + 160 > budget {
-                        out.push_str("…[more definitions omitted]\n");
+                        out.push_str(&format!("…[+{} more definition(s) omitted; narrow with `path` or raise `limit`]\n", total_defs - shown));
                         return Ok(out);
                     }
                     let line = if let Some(ref d) = doc_opt {
@@ -870,21 +947,31 @@ pub(crate) fn xref_budget(
                 prod_callers.len(),
                 test_callers.len()
             ));
+            let mut shown_callers = 0usize;
             for (rel, ln, who) in prod_callers.iter().take(20) {
                 let line = format!("  [CALL] {rel}:{ln} ({who})\n");
                 if out.len() + line.len() + 300 > budget {
-                    out.push_str("  …[more callers omitted]\n");
                     break;
                 }
                 out.push_str(&line);
+                shown_callers += 1;
+            }
+            if prod_callers.len() > shown_callers {
+                out.push_str(&format!("  …[+{} more caller(s); use `callers` with `path`/`limit`]\n", prod_callers.len() - shown_callers));
             }
             if !test_callers.is_empty() || !indirect_tests.is_empty() {
                 out.push_str("Covering tests:\n");
                 for (rel, ln, who) in test_callers.iter().take(12) {
                     out.push_str(&format!("  [TEST] {rel}:{ln} ({who})\n"));
                 }
+                if test_callers.len() > 12 {
+                    out.push_str(&format!("  …[+{} more test caller(s)]\n", test_callers.len() - 12));
+                }
                 for (rel, who) in indirect_tests.iter().take(8) {
                     out.push_str(&format!("  [TEST 1-hop] {rel} ({who})\n"));
+                }
+                if indirect_tests.len() > 8 {
+                    out.push_str(&format!("  …[+{} more 1-hop test(s)]\n", indirect_tests.len() - 8));
                 }
             } else {
                 out.push_str("Covering tests: none directly referencing this symbol.\n");

@@ -266,6 +266,16 @@ struct StatusOut {
     dirty_files: Vec<String>,
     /// Most recent release tags, newest first.
     releases: Vec<PastRelease>,
+    /// Explicit target requested with `version` (`patch`, `0.9.4`, ...), resolved against the base.
+    /// `notes_path`, `notes_exists` and the `next:` commands then describe this version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    /// Draft notes already written for a version other than the commit-based suggestion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    existing_notes: Option<String>,
+    /// Pre-1.0 hint: the suggested minor bump is driven by few `feat` commits among many fixes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    patch_note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -303,7 +313,25 @@ fn past_releases(ctx: &Ctx, n: usize) -> Vec<PastRelease> {
         .collect()
 }
 
-fn status(ctx: &Ctx) -> StatusOut {
+/// A draft notes file for a candidate bump newer than the latest tag, when it is not the version
+/// the commits suggest (e.g. `v0.9.4.md` written as a patch while commits say `0.10.0`).
+fn existing_notes_for_other_bump(ctx: &Ctx, suggested: Option<&Ver>) -> Option<String> {
+    let base = ctx.base();
+    let latest = ctx.tags.first().map(|t| &t.ver);
+    for bump in ["patch", "minor", "major", "prerelease"] {
+        let Ok(v) = base.resolve(bump) else { continue };
+        if latest.is_some_and(|l| v <= *l) || suggested == Some(&v) {
+            continue;
+        }
+        let path = ctx.notes_path(&ctx.tag_for(&v));
+        if ctx.ws.join(&path).is_file() {
+            return Some(format!("{path} ({bump} → {v})"));
+        }
+    }
+    None
+}
+
+fn status(ctx: &Ctx, version: Option<&str>) -> Result<StatusOut, String> {
     let ws = &ctx.ws;
     let cs = ctx.commits_since(None);
     let explicit = |k: &str| cs.iter().filter(|c| !c.inferred && c.kind == k).count();
@@ -322,7 +350,14 @@ fn status(ctx: &Ctx) -> StatusOut {
         }
     }
     let suggested = ctx.suggestion(&cs);
-    let suggested_ver = suggested.version.as_deref().and_then(Ver::parse);
+    let commit_ver = suggested.version.as_deref().and_then(Ver::parse);
+    let target = match version {
+        Some(v) => Some(ctx.base().resolve(v)?),
+        None => None,
+    };
+    let existing_notes = if target.is_none() { existing_notes_for_other_bump(ctx, commit_ver.as_ref()) } else { None };
+    // Everything below (notes path, CI wiring, `next:` commands) follows the explicit target.
+    let suggested_ver = target.clone().or(commit_ver);
     let tag = suggested_ver.as_ref().map(|v| ctx.tag_for(v)).unwrap_or_default();
     let notes_path = ctx.notes_path(if tag.is_empty() { "<tag>" } else { &tag });
     let notes_exists = !tag.is_empty() && ws.join(&notes_path).is_file();
@@ -343,7 +378,16 @@ fn status(ctx: &Ctx) -> StatusOut {
         (!tag.is_empty()).then_some(tag.as_str()),
         suggested_ver.as_ref(),
     );
-    StatusOut {
+    let (breaking, feats, fixes) = (cs.iter().filter(|c| c.breaking).count(), explicit("feat"), explicit("fix") + explicit("perf"));
+    let patch_note = (target.is_none() && ctx.base().major == 0 && suggested.bump == "minor" && breaking == 0 && feats > 0 && fixes > feats)
+        .then(|| ctx.base().resolve("patch").ok())
+        .flatten()
+        .map(|p| {
+            format!(
+                "pre-1.0 minor bump from {feats} feat commit(s) alongside {fixes} fix(es); pass version: \"patch\" ({p}) to release as a patch instead"
+            )
+        });
+    Ok(StatusOut {
         version: ctx.base().to_string(),
         latest_tag: ctx.tags.first().map(|t| t.name.clone()),
         latest_stable: ctx.tags.iter().find(|t| !t.ver.is_pre()).map(|t| t.name.clone()),
@@ -355,9 +399,9 @@ fn status(ctx: &Ctx) -> StatusOut {
         stacks,
         drift: if seen.len() > 1 { seen } else { Vec::new() },
         commits_since: cs.len(),
-        breaking: cs.iter().filter(|c| c.breaking).count(),
-        feats: explicit("feat"),
-        fixes: explicit("fix") + explicit("perf"),
+        breaking,
+        feats,
+        fixes,
         unconventional: notes::unconventional_count(&cs),
         bumps: ["patch", "minor", "major", "prerelease"]
             .into_iter()
@@ -374,7 +418,10 @@ fn status(ctx: &Ctx) -> StatusOut {
         notes_path,
         config: ws.join(DEFAULT_CONFIG_PATH).is_file(),
         manifests: ctx.manifests.clone(),
-    }
+        target: target.map(|t| t.to_string()),
+        existing_notes,
+        patch_note,
+    })
 }
 
 fn render_status(s: &StatusOut) -> String {
@@ -434,7 +481,23 @@ fn render_status(s: &StatusOut) -> String {
     if let Some(w) = &s.ci_notes_warning {
         o.push_str(&format!("⚠ {w}\n"));
     }
-    if let Some(v) = &s.suggested.version {
+    if let Some(t) = &s.target {
+        o.push_str(&format!(
+            "target: {t} (requested; commits suggest {}) · notes {}{}\n",
+            s.suggested.version.as_deref().unwrap_or("-"),
+            s.notes_path,
+            if s.notes_exists { " (exists)" } else { "" }
+        ));
+    }
+    if let Some(n) = &s.existing_notes {
+        o.push_str(&format!(
+            "⚠ draft notes already exist for another version: {n}; pass version: \"<that version>\" to release it (suggestion above is commit-based)\n"
+        ));
+    }
+    if let Some(n) = &s.patch_note {
+        o.push_str(&format!("note: {n}\n"));
+    }
+    if let Some(v) = s.target.as_ref().or(s.suggested.version.as_ref()) {
         o.push_str(&format!("next: vx release preflight {v} · vx release notes {v} --write · vx release publish {v} --dry-run\n"));
     }
     o
@@ -516,7 +579,7 @@ pub fn run(ws: &Path, a: &Value) -> Result<String, String> {
     let log = |action: &str, entry: Value| activity::record(ws, id, source, action, entry);
     match action {
         "status" => {
-            let st = status(&ctx);
+            let st = status(&ctx, version)?;
             if as_json {
                 return pretty(serde_json::to_value(&st).map_err(|e| e.to_string())?);
             }
@@ -734,6 +797,9 @@ pub fn run(ws: &Path, a: &Value) -> Result<String, String> {
                     if !dry {
                         log("draft", json!({ "ok": true, "version": want_ver, "tag": want_tag, "summary": "draft release staged" }));
                     }
+                    if as_json {
+                        return pretty(json!({ "ok": true, "dry_run": dry, "version": want_ver, "tag": want_tag, "message": text }));
+                    }
                     Ok(text)
                 }
                 Err(e) => {
@@ -744,13 +810,16 @@ pub fn run(ws: &Path, a: &Value) -> Result<String, String> {
         }
         "verify" => {
             let target = match version {
-                Some(v) => ctx.base().resolve(v)?,
+                // An explicit version or tag (`0.22.2`, `v0.22.2`) is parsed as is; only the
+                // `patch|minor|major` keywords bump from the base.
+                Some(v) => Ver::parse(v).map_or_else(|| ctx.base().resolve(v), Ok)?,
                 None => ctx.tags.first().map(|t| t.ver.clone()).ok_or("no release tag to verify; pass a version")?,
             };
             let report = flow::verify(&ctx, &target);
             log("verify", json!({
                 "ok": report.ok, "version": report.version, "tag": report.tag,
-                "summary": if report.ok { "release verified".to_string() } else { "verification found problems".to_string() },
+                "pending": report.pending,
+                "summary": if !report.ok { "verification found problems".to_string() } else if report.pending { "release pending (CI in progress)".to_string() } else { "release verified".to_string() },
                 "detail": serde_json::to_value(&report).unwrap_or(Value::Null),
             }));
             if as_json {

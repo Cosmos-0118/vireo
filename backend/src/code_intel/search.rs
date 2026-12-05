@@ -16,8 +16,8 @@ use std::time::Duration;
 use super::doc::{line_hash, Doc};
 use super::journal;
 use super::util::{
-    command, find_path_candidates, ignored_dir, norm_slashes, output_budget, rel_of,
-    resolve_with_cwd, run_capture, top_level_dirs,
+    assemble_fair, command, external_note, external_read_target, find_path_candidates, ignored_dir, looks_truncated,
+    norm_slashes, output_budget, rel_of, resolve_with_cwd, run_capture, top_level_dirs,
 };
 use super::view::use_explicit_hashes;
 
@@ -32,6 +32,8 @@ pub struct SearchOpts {
     pub files_only: bool,
     pub limit: usize,
     pub hashes: bool,
+    /// Read-only search of an absolute `path` outside the workspace (`allow_outside` / `external`).
+    pub allow_outside: bool,
 }
 
 impl Default for SearchOpts {
@@ -46,6 +48,7 @@ impl Default for SearchOpts {
             files_only: false,
             limit: 80,
             hashes: false,
+            allow_outside: false,
         }
     }
 }
@@ -70,6 +73,8 @@ pub(crate) struct ResolvedScope {
     pub targets: Vec<String>,
     pub globs: Vec<String>,
     pub notes: Vec<String>,
+    /// Read-only external search root: targets, globs and hit paths are relative to it (not the workspace).
+    pub root: Option<PathBuf>,
 }
 
 /// Resolve user-supplied `path` and `globs` into concrete workspace targets + globs.
@@ -78,7 +83,9 @@ pub(crate) fn resolve_scope(
     path: Option<&str>,
     globs: &[String],
     cwd: Option<&Path>,
+    allow_outside: bool,
 ) -> Result<ResolvedScope, String> {
+    let mut root: Option<PathBuf> = None;
     let mut targets: Vec<String> = Vec::new();
     let mut out_globs: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -89,11 +96,14 @@ pub(crate) fn resolve_scope(
         if cleaned.is_empty() {
             return Ok(Vec::new());
         }
-        if let Ok(full) = resolve_with_cwd(ws, cwd, &cleaned) {
-            if full.exists() {
+        match resolve_with_cwd(ws, cwd, &cleaned) {
+            Ok(full) if full.exists() => {
                 let rel = rel_of(ws, &full);
                 return Ok(vec![if rel == "." { ".".to_string() } else { rel }]);
             }
+            // Never swallow a refusal: `..` stays forbidden and an outside path says so.
+            Err(e) if e.contains("traversal") || (!allow_missing && e.contains("outside the workspace")) => return Err(e),
+            _ => {}
         }
         let cands = find_path_candidates(ws, &cleaned, true, true);
         match cands.len() {
@@ -130,7 +140,17 @@ pub(crate) fn resolve_scope(
     };
 
     if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
-        targets.extend(resolve_target(p, false, &mut notes)?);
+        if let Some(ext) = external_read_target(ws, p, allow_outside)? {
+            notes.push(external_note(&ext));
+            if ext.is_dir() {
+                root = Some(ext);
+            } else {
+                root = ext.parent().map(Path::to_path_buf);
+                targets.extend(ext.file_name().map(|n| n.to_string_lossy().to_string()));
+            }
+        } else {
+            targets.extend(resolve_target(p, false, &mut notes)?);
+        }
     }
 
     let cwd_rel: Option<String> = cwd.and_then(|c| {
@@ -188,7 +208,7 @@ pub(crate) fn resolve_scope(
 
     targets.sort();
     targets.dedup();
-    Ok(ResolvedScope { targets, globs: out_globs, notes })
+    Ok(ResolvedScope { targets, globs: out_globs, notes, root })
 }
 
 enum RgOutcome {
@@ -502,7 +522,9 @@ pub(crate) fn search_budget(ws: &Path, query: &str, opts: &SearchOpts, budget: u
     }
 }
 
-/// Run multiple search queries in parallel, splitting `output_budget()` fairly across them.
+/// Run multiple search queries in parallel and share `output_budget()` max-min fairly: every query
+/// runs with the whole budget, then the results are assembled by water-filling, so a query with no
+/// hits donates its entire slice to the heavier ones and none is silently dropped.
 pub fn search_many(ws: &Path, queries: &[(String, SearchOpts)]) -> Result<String, String> {
     if queries.is_empty() {
         return Err("`queries` is empty".into());
@@ -511,49 +533,36 @@ pub fn search_many(ws: &Path, queries: &[(String, SearchOpts)]) -> Result<String
         return search(ws, &queries[0].0, &queries[0].1);
     }
     let total = output_budget();
-    let per_budget = (total / queries.len()).max(1_200);
     let results: Vec<Result<String, String>> = std::thread::scope(|s| {
         let handles: Vec<_> = queries
             .iter()
             .map(|(q, opts)| {
                 let q = q.clone();
                 let opts = opts.clone();
-                s.spawn(move || search_budget(ws, &q, &opts, per_budget))
+                s.spawn(move || search_budget(ws, &q, &opts, total))
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("search worker panicked".into()))).collect()
     });
-    let mut out = String::new();
-    for (idx, ((q, _), res)) in queries.iter().zip(results).enumerate() {
-        if idx > 0 && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let header = format!("=== query: {q} ===\n");
-        let left = total.saturating_sub(out.len());
-        if left < 300 {
-            out.push_str(&format!("…[{} more query result(s) omitted due to budget]\n", queries.len() - idx));
-            break;
-        }
-        out.push_str(&header);
-        let body = match res {
-            Ok(t) => t,
-            Err(e) => format!("Error: {e}\n"),
-        };
-        let slice_max = (total.saturating_sub(out.len()) / (queries.len() - idx)).max(800).min(total.saturating_sub(out.len()));
-        if body.len() <= slice_max {
-            out.push_str(&body);
-        } else {
-            let mut cut = 0usize;
-            for line in body.lines() {
-                if cut > 0 && cut + line.len() + 48 > slice_max {
-                    break;
-                }
-                out.push_str(line);
-                out.push('\n');
-                cut += line.len() + 1;
-            }
-            out.push_str("…[truncated to fit multi-query budget]\n");
-        }
+    let parts: Vec<(String, String)> = queries
+        .iter()
+        .zip(results)
+        .map(|((q, _), res)| {
+            let body = match res {
+                Ok(t) => t,
+                Err(e) => format!("Error: {e}\n"),
+            };
+            (format!("=== query: {q} ===\n"), body)
+        })
+        .collect();
+    let (mut out, clipped) = assemble_fair(&parts, total, &|i, shown, all| {
+        format!("…[query {} truncated: showed {shown}/{all} lines; re-run it alone or narrow path/glob]\n", i + 1)
+    });
+    let inner: Vec<usize> = (0..parts.len()).filter(|i| !clipped.contains(i) && looks_truncated(&parts[*i].1)).collect();
+    let cut: Vec<usize> = { let mut c = clipped; c.extend(inner); c.sort_unstable(); c };
+    if !cut.is_empty() {
+        let names: Vec<String> = cut.iter().map(|i| format!("query {} ({})", i + 1, queries[*i].0)).collect();
+        out.push_str(&format!("⚠ search budget cut: {} — re-run cut quer{} individually for full output.\n", names.join(", "), if cut.len() == 1 { "y" } else { "ies" }));
     }
     Ok(out)
 }
@@ -600,11 +609,25 @@ fn signal_tier(rel: &str) -> u8 {
     }
     0
 }
+/// A hit line capped at 200 chars; a cut line ends in `…` so it never looks complete.
+fn clip_hit_line(raw: &str) -> String {
+    let mut text: String = raw.chars().take(200).collect();
+    if raw.chars().nth(200).is_some() {
+        text.push('…');
+    }
+    text
+}
+
 fn search_once(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Result<String, String> {
     if query.trim().is_empty() {
         return Err("empty query".into());
     }
-    let mut scope = resolve_scope(ws, opts.path.as_deref(), &opts.globs, opts.cwd.as_deref())?;
+    let mut scope = resolve_scope(ws, opts.path.as_deref(), &opts.globs, opts.cwd.as_deref(), opts.allow_outside)?;
+    // An external (read-only) search is rooted at that directory: hits, globs and context lines are
+    // all resolved against it instead of the workspace.
+    let external = scope.root.is_some();
+    let root_buf = scope.root.clone();
+    let ws = root_buf.as_deref().unwrap_or(ws);
     let mut hits = match run_search_pass(ws, query, &scope.targets, &scope.globs, opts)? {
         Some(h) => h,
         None => {
@@ -774,7 +797,7 @@ fn search_once(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Resu
                         shown_hits += 1;
                     }
                     let sep = if is_hit { "|" } else { "-" };
-                    let text: String = raw.chars().take(200).collect();
+                    let text = clip_hit_line(raw);
                     if explicit_hashes {
                         file_body.push_str(&format!("{ln}#{}{sep}{text}\n", line_hash(raw)));
                     } else {
@@ -788,7 +811,7 @@ fn search_once(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Resu
                 }
             }
             if !file_rows.is_empty() {
-                let rev_tag = journal::note_shown(&full, &doc, &file_rows)
+                let rev_tag = if external { None } else { journal::note_shown(&full, &doc, &file_rows) }
                     .map(|r| format!(" @r{r}"))
                     .unwrap_or_default();
                 res.push_str(&format!("# {file}{rev_tag}\n{file_body}"));
@@ -830,7 +853,7 @@ fn search_once(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Resu
                 flat_capped = true;
                 break;
             }
-            let text: String = raw.chars().take(200).collect();
+            let text = clip_hit_line(raw);
             if explicit_hashes {
                 file_body.push_str(&format!("{line}#{}| {}\n", line_hash(raw), text.trim_end()));
             } else {
@@ -844,6 +867,7 @@ fn search_once(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Resu
         if !file_body.is_empty() {
             let rev_tag = doc_opt
                 .as_ref()
+                .filter(|_| !external)
                 .and_then(|d| journal::note_shown(&full, d, &file_rows))
                 .map(|r| format!(" @r{r}"))
                 .unwrap_or_default();

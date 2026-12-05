@@ -182,6 +182,10 @@ fn flag_takes_value(cmd: &str, flag: &str) -> bool {
                 | "--test-for"
                 | "--action"
                 | "--job"
+                | "--allow-dir"
+                | "--tag"
+                | "--message"
+                | "-m"
         ),
     }
 }
@@ -281,6 +285,9 @@ fn main() {
             "-r" if cmd == "replace" => "--regex",
             "-w" if cmd == "check" => "--warnings",
             "-w" if cmd == "mcp" => "--workspace",
+            "-m" if cmd == "git" => "--message",
+            "-u" if cmd == "git" => "--include-untracked",
+            "--external" => "--allow-outside",
             _ => continue,
         };
         *name = canon.to_string();
@@ -288,11 +295,11 @@ fn main() {
 
     let allowed: &[&str] = match cmd {
         "outline" => &[],
-        "view" => &["--fold", "--hashes"],
+        "view" => &["--fold", "--hashes", "--allow-dir", "--allow-outside"],
         "map" => &["--dir"],
-        "search" => &["--glob", "--path", "--literal", "--ignore-case", "--context", "--files", "--limit", "--hashes"],
+        "search" => &["--glob", "--path", "--literal", "--ignore-case", "--context", "--files", "--limit", "--hashes", "--allow-dir", "--allow-outside"],
         "xref" => &["--mode", "--path", "--limit"],
-        "git" => &["--path", "--target", "--base", "--staged", "--stat", "--limit"],
+        "git" => &["--path", "--target", "--base", "--staged", "--stat", "--limit", "--message", "--include-untracked"],
         "undo" => &["--steps", "--path", "--list", "--dry-run", "--force"],
         "apply" => &["--file", "--dry-run", "--partial"],
         "replace" => &["--path", "--glob", "--regex", "--dry-run", "--expected", "--all-files", "--old-file", "--new-file"],
@@ -301,10 +308,10 @@ fn main() {
         "create" => &["--text", "--file", "--force"],
         "ast" => &["-r", "--rewrite", "-l", "--lang", "--dry-run", "--inside", "--has", "--not", "--kind"],
         "check" => &["--cmd", "--timeout", "--raw", "--warnings", "--dir", "--focus", "--test-for", "--action", "--job"],
-        "mcp" => &["--workspace", "--read-only"],
+        "mcp" => &["--workspace", "--read-only", "--allow-dir"],
         "release" => &[
             "--version", "--dry-run", "--skip-tests", "--write", "--changelog", "--notes-file", "--publish", "--no-push",
-            "--asset", "--only", "--json",
+            "--asset", "--only", "--json", "--tag",
         ],
         _ => &[],
     };
@@ -324,6 +331,15 @@ fn main() {
             fail(&format!(
                 "Error: unknown flag `{name}` for `vx {cmd}` (accepts: {list}).{did}{dashes} Nothing was changed.\n{USAGE}"
             ));
+        }
+    }
+    // Extra read-only roots for `search` / `view` (also `VX_READ_DIRS`); never widens any write.
+    for (k, v) in &flags {
+        if k == "--allow-dir" {
+            let dir = v.as_deref().unwrap_or_else(|| fail("Error: --allow-dir requires a directory."));
+            if let Err(e) = code_intel::add_read_dir(dir) {
+                fail(&format!("Error: {e}"));
+            }
         }
     }
     let modes: Vec<&str> = ["--delete", "--insert-after", "--insert-before", "--replace"]
@@ -368,6 +384,7 @@ fn main() {
     if cmd == "mcp" {
         // An MCP server's cwd is whatever the host launched it from (often the IDE's install
         // folder), so `VIREO_WORKSPACE` wins here even when cwd isn't inside it.
+        // (`--allow-dir` roots were registered above.)
         let explicit = flag_val(&["--workspace"])
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("VIREO_WORKSPACE").map(PathBuf::from).filter(|w| w.is_dir()));
@@ -388,9 +405,10 @@ fn main() {
             }
             let fold = has("--fold");
             let hashes = has("--hashes");
+            let outside = has("--allow-outside");
             if pos.len() == 1 {
                 let (p, t) = code_intel::split_view_spec(&pos[0]);
-                ("view", json!({ "path": p, "target": t, "cwd": cwd_s, "fold": fold, "hashes": hashes }))
+                ("view", json!({ "path": p, "target": t, "cwd": cwd_s, "fold": fold, "hashes": hashes, "allow_outside": outside }))
             } else {
                 // `view a.rs 10..20 40..50` / `view a.rs Foo Bar`: when no later argument is a file
                 // (or a `file:target` spec), they are targets inside the first file.
@@ -401,9 +419,9 @@ fn main() {
                         t.is_none() && !cwd.join(p).is_file() && !ws.join(p).is_file()
                     });
                 if rest_are_targets {
-                    ("view", json!({ "path": pos[0], "target": pos[1..].join(","), "cwd": cwd_s, "fold": fold, "hashes": hashes }))
+                    ("view", json!({ "path": pos[0], "target": pos[1..].join(","), "cwd": cwd_s, "fold": fold, "hashes": hashes, "allow_outside": outside }))
                 } else {
-                    ("view", json!({ "specs": pos, "cwd": cwd_s, "fold": fold, "hashes": hashes }))
+                    ("view", json!({ "specs": pos, "cwd": cwd_s, "fold": fold, "hashes": hashes, "allow_outside": outside }))
                 }
             }
         }
@@ -431,6 +449,7 @@ fn main() {
                     "files_only": has("--files"),
                     "limit": flag_val(&["--limit"]).and_then(|v| v.parse::<u64>().ok()).unwrap_or(80),
                     "hashes": has("--hashes"),
+                    "allow_outside": has("--allow-outside"),
                 }),
             )
         }
@@ -451,15 +470,33 @@ fn main() {
         }
         "git" => {
             let action = pos.first().cloned().unwrap_or_else(|| "status".into());
-            let path = flag_val(&["--path"]).or_else(|| pos.get(1).cloned());
-            let target = flag_val(&["--target"]).or_else(|| pos.get(2).cloned());
+            // `git show [ref] [path]` and `git stash [list|show|push|pop|apply|drop] [ref]` read their
+            // positionals differently from the `[path] [target]` of the other actions.
+            let (mut path, mut target, mut base, mut sub) = (flag_val(&["--path"]), flag_val(&["--target"]), flag_val(&["--base"]), None);
+            match action.as_str() {
+                "show" => {
+                    base = base.or_else(|| pos.get(1).cloned());
+                    path = path.or_else(|| pos.get(2).cloned());
+                }
+                "stash" => {
+                    sub = pos.get(1).cloned();
+                    target = target.or_else(|| pos.get(2).cloned());
+                }
+                _ => {
+                    path = path.or_else(|| pos.get(1).cloned());
+                    target = target.or_else(|| pos.get(2).cloned());
+                }
+            }
             (
                 "git",
                 json!({
                     "action": action,
                     "path": path,
                     "target": target,
-                    "base": flag_val(&["--base"]),
+                    "base": base,
+                    "subcommand": sub,
+                    "message": flag_val(&["--message"]),
+                    "include_untracked": has("--include-untracked"),
                     "staged": has("--staged"),
                     "stat": has("--stat"),
                     "limit": flag_val(&["--limit"]).and_then(|v| v.parse::<u64>().ok()).unwrap_or(15),
@@ -606,17 +643,13 @@ fn main() {
             )
         }
         "release" => {
-            const ACTIONS: [&str; 7] = ["status", "preflight", "notes", "bump", "publish", "verify", "activity"];
-            let (action, rest) = match pos.first().map(String::as_str) {
-                Some(a) if ACTIONS.contains(&a) => (a.to_string(), &pos[1..]),
-                Some(a) => fail(&format!("unknown release action `{a}` ({})\n{USAGE}", ACTIONS.join("|"))),
-                None => ("status".to_string(), &pos[..]),
-            };
+            let (action, rest) = split_release_action(&pos).unwrap_or_else(|e| fail(&format!("{e}\n{USAGE}")));
             (
                 "release",
                 json!({
                     "action": action,
-                    "version": flag_val(&["--version"]).or_else(|| rest.first().cloned()),
+                    "version": flag_val(&["--version"]).or_else(|| if action == "body" { None } else { rest.first().cloned() }),
+                    "tag": flag_val(&["--tag"]).or_else(|| if action == "body" { rest.first().cloned() } else { None }),
                     "dry_run": has("--dry-run"),
                     "skip_tests": has("--skip-tests"),
                     "write": has("--write"),
@@ -640,12 +673,31 @@ fn main() {
             if !out.ends_with('\n') {
                 println!("{out}");
             }
-            if matches!(op, "check" | "release") && !payload["json"].as_bool().unwrap_or(false) && code_intel::check_failed(&out) {
+            // Only verdict-style runs set the exit code: `notes` / `body` / `status` echo commit text,
+            // which may itself start with `✖`.
+            let verdict = op == "check" || (op == "release" && release_is_verdict(payload["action"].as_str().unwrap_or("")));
+            if verdict && !payload["json"].as_bool().unwrap_or(false) && code_intel::check_failed(&out) {
                 std::process::exit(1);
             }
         }
         Err(e) => fail(&format!("Error: {e}")),
     }
+}
+
+const RELEASE_ACTIONS: [&str; 9] = ["status", "preflight", "notes", "bump", "draft", "publish", "verify", "activity", "body"];
+
+/// `vx release [action] [args...]`: the action and the positionals after it (`status` when absent).
+fn split_release_action(pos: &[String]) -> Result<(String, &[String]), String> {
+    match pos.first().map(String::as_str) {
+        Some(a) if RELEASE_ACTIONS.contains(&a) => Ok((a.to_string(), &pos[1..])),
+        Some(a) => Err(format!("unknown release action `{a}` ({})", RELEASE_ACTIONS.join("|"))),
+        None => Ok(("status".to_string(), pos)),
+    }
+}
+
+/// Release actions whose output is a pass/fail report (and so sets the exit code).
+fn release_is_verdict(action: &str) -> bool {
+    matches!(action, "preflight" | "publish" | "bump" | "draft" | "verify")
 }
 
 /// `agent` when `vx` runs inside a coding agent (so the Releases page credits it), else `cli`.
@@ -677,6 +729,96 @@ mod vx_tests {
             le_raw.extend_from_slice(&u.to_le_bytes());
         }
         assert_eq!(decode_input(&le_raw), "fn main() {}");
+    }
+
+    #[test]
+    fn release_cli_dispatches_draft_body_and_only_verdicts_set_the_exit_code() {
+        let pos = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let p = pos(&["draft", "0.9.4"]);
+        let (action, rest) = split_release_action(&p).unwrap();
+        assert_eq!((action.as_str(), rest), ("draft", &p[1..]));
+        assert_eq!(split_release_action(&pos(&["body", "v1.0.0"])).unwrap().0, "body");
+        assert_eq!(split_release_action(&[]).unwrap().0, "status");
+        assert_eq!(split_release_action(&pos(&["0.9.4"])).unwrap_err().contains("unknown release action"), true);
+        for a in RELEASE_ACTIONS {
+            assert!(split_release_action(&pos(&[a])).is_ok(), "{a}");
+        }
+        for a in ["preflight", "publish", "bump", "draft", "verify"] {
+            assert!(release_is_verdict(a), "{a}");
+        }
+        for a in ["status", "notes", "body", "activity"] {
+            assert!(!release_is_verdict(a), "{a}: commit text may start with ✖");
+        }
+        for f in ["--allow-dir", "--tag", "--message", "-m"] {
+            assert!(flag_takes_value("git", f), "{f}");
+        }
+    }
+
+    #[test]
+    fn mcp_read_only_mode_allows_read_only_git_and_release_and_blocks_the_rest() {
+        let ws = std::env::temp_dir().join(format!("vireo-mcp-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let call = |ro: bool, name: &str, args: serde_json::Value| {
+            let r = handle_mcp_request(&ws, ro, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+            (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+        };
+        // Mutating stash and publishing are refused in read-only mode, by name.
+        for (name, args, what) in [
+            ("git", json!({"action": "stash", "subcommand": "push"}), "git stash push"),
+            ("git", json!({"action": "stash", "op": "pop"}), "git stash pop"),
+            ("release", json!({"action": "publish"}), "release publish"),
+            ("release", json!({"command": "draft"}), "release draft"),
+            ("replace", json!({"old": "a", "new": "b"}), "replace"),
+        ] {
+            let (err, t) = call(true, name, args);
+            assert!(err && t.contains("disabled in read-only mode") && t.contains(what), "{what}: {t}");
+        }
+        // Read-only git and release inspection still get through (and fail on their own merits here).
+        for (name, args) in [
+            ("git", json!({"action": "stash"})),
+            ("git", json!({"action": "stash", "subcommand": "list"})),
+            ("git", json!({"action": "show"})),
+            ("release", json!({"action": "status"})),
+            ("release", json!({"subcommand": "activity"})),
+        ] {
+            let (_, t) = call(true, name, args.clone());
+            assert!(!t.contains("disabled in read-only mode"), "{args}: {t}");
+        }
+        let list = handle_mcp_request(&ws, true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"release") && !names.contains(&"apply"), "{names:?}");
+        let git = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "git").unwrap();
+        assert_eq!(git["annotations"]["readOnlyHint"], false, "git can stash");
+        assert!(git["inputSchema"]["properties"]["subcommand"].is_object());
+        for tool in ["search", "view"] {
+            let t = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap();
+            assert!(t["inputSchema"]["properties"]["allow_outside"].is_object(), "{tool} documents allow_outside");
+        }
+    }
+
+    #[test]
+    fn mcp_search_and_view_read_outside_the_workspace_only_when_asked() {
+        let base = std::env::temp_dir().join(format!("vireo-mcp-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (ws, ext) = (base.join("ws"), base.join("ext"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("n.txt"), "needle outside\n").unwrap();
+        let file = ext.join("n.txt").to_string_lossy().to_string();
+        let call = |name: &str, args: serde_json::Value| {
+            let r = handle_mcp_request(&ws, false, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+            (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+        };
+        let (err, t) = call("view", json!({"path": file}));
+        assert!(err && t.contains("allow_outside: true"), "{t}");
+        let (err, t) = call("view", json!({"file_path": file, "external": true}));
+        assert!(!err && t.contains("needle outside") && t.contains("(external read-only:"), "{t}");
+        let (err, t) = call("search", json!({"pattern": "needle", "dir": ext.to_string_lossy(), "allow_outside": true}));
+        assert!(!err && t.contains("needle outside"), "{t}");
+        let (err, _) = call("edit", json!({"path": file, "start": "1", "new_text": "x", "allow_outside": true}));
+        assert!(err);
+        assert_eq!(std::fs::read_to_string(ext.join("n.txt")).unwrap(), "needle outside\n");
     }
 
     #[test]

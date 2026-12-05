@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use tree_sitter::{Language, Node, Parser};
 
-use super::doc::{line_hash, read_doc_smart, splice, text_to_lines, Doc};
+use super::doc::{line_hash, read_doc_ext, read_doc_smart, splice, text_to_lines, Doc};
 use super::edit::finish_edit;
 use super::util::{
     command, find_path_candidates, ignored_dir, missing_path_err, norm_slashes, output_budget,
@@ -778,12 +778,14 @@ fn markdown_outline(rel: &str, doc: &Doc) -> String {
     out
 }
 
+#[allow(dead_code)] // public API (the app and tests); the vx ops call `outline_budget_ext` directly
 pub fn outline(ws: &Path, path: &str, cwd: Option<&Path>) -> Result<String, String> {
-    outline_budget(ws, path, cwd, output_budget())
+    outline_budget_ext(ws, path, cwd, output_budget(), false)
 }
 
-pub(crate) fn outline_budget(ws: &Path, path: &str, cwd: Option<&Path>, budget: usize) -> Result<String, String> {
-    let (_, rel, doc, note) = read_doc_smart(ws, path, cwd)?;
+/// [`outline_budget`] that may also read a file outside the workspace (see `external_read_target`).
+pub(crate) fn outline_budget_ext(ws: &Path, path: &str, cwd: Option<&Path>, budget: usize, allow_outside: bool) -> Result<String, String> {
+    let (_, rel, doc, note) = read_doc_ext(ws, path, cwd, allow_outside)?;
     let prefix = note.map(|n| format!("{n}\n")).unwrap_or_default();
     if rel.to_lowercase().ends_with(".md") || rel.to_lowercase().ends_with(".markdown") {
         let full = format!("{prefix}{}", markdown_outline(&rel, &doc));
@@ -990,6 +992,7 @@ pub(crate) fn is_test_path(rel: &str) -> bool {
         || name.contains("_test.")
         || l.contains("/__tests__/")
         || l.contains("/tests/")
+        || l.contains("/test/")
 }
 
 /// Workspace-relative files with uncommitted changes (modified, staged or untracked). Cached on the
@@ -1274,6 +1277,31 @@ pub(crate) fn scan_workspace_index(ws: &Path, root: &Path) -> Vec<IndexedFile> {
 }
 
 pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<String, String> {
+    repo_map_budget(ws, query, dir, output_budget())
+}
+
+/// Structural weight for architecture hubs (`mod.rs`, `lib.rs`, `main.rs`, `index.ts[x]`, `mcp.rs`):
+/// the files that declare submodules or re-export them should not sink below their helpers.
+fn hub_bonus(e: &IndexedFile) -> f64 {
+    let name = e.rel.rsplit('/').next().unwrap_or(&e.rel);
+    if !matches!(name, "mod.rs" | "lib.rs" | "main.rs" | "index.ts" | "index.tsx" | "mcp.rs") {
+        return 0.0;
+    }
+    let decls = e
+        .syms
+        .iter()
+        .filter(|s| s.depth == 0 && s.sig.ends_with(';') && (s.sig.starts_with("mod ") || s.sig.contains(" mod ")))
+        .count();
+    if decls > 0 {
+        2.0 + 0.5 * decls.min(8) as f64
+    } else if matches!(name, "index.ts" | "index.tsx" | "mcp.rs") && !e.syms.is_empty() {
+        1.5
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn repo_map_budget(ws: &Path, query: Option<&str>, dir: Option<&str>, max_bytes: usize) -> Result<String, String> {
     let mut dir_note: Option<String> = None;
     let root = match dir.filter(|d| !d.trim().is_empty()) {
         Some(d) => {
@@ -1337,6 +1365,8 @@ pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<Str
             let mut f = top as f64 + rest as f64 / (scores.len().max(1) as f64).sqrt();
             if demote_tests && is_test_path(&e.rel) {
                 f *= 0.25;
+            } else {
+                f += hub_bonus(e);
             }
             (f * 4.0) as i64
         })
@@ -1399,7 +1429,7 @@ pub fn repo_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<Str
     }
     // A bare `map` is an orientation overview, so keep it short; a query or dir earns more room.
     let narrowed = dir.is_some_and(|d| !d.trim().is_empty());
-    let budget = (if !tokens.is_empty() { 7000 } else if narrowed { 8000 } else { 4500 }).min(output_budget());
+    let budget = (if !tokens.is_empty() { 7000 } else if narrowed { 8000 } else { 4500 }).min(max_bytes);
     let mut out = dir_note.unwrap_or_default();
     if tokens.is_empty() {
         // Directory histogram first: cheap orientation that lets the caller pick a `dir`.
