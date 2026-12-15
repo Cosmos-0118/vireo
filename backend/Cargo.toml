@@ -25,6 +25,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "proce
 tower-http = { version = "0.7", features = ["cors"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Sandboxed JS (QuickJS-NG) for `vx run`; only the `vx` bin links it. Pre-generated bindings: no bindgen/libclang.
+rquickjs = "0.15"
 portable-pty = "0.9"
 notify = "9"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }

@@ -30,6 +30,8 @@ mod patch_parse;
 mod release;
 mod replace;
 mod search;
+#[allow(dead_code)] // structured ops back `vx run` only; the app shares this module
+mod structured;
 mod symbols;
 mod util;
 mod view;
@@ -46,7 +48,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[allow(unused_imports)]
-pub use util::{set_mcp_mode, use_bundled_tools};
+pub use util::{set_mcp_mode, use_bundled_tools, with_output_budget};
+#[allow(unused_imports)] // the `vx` bin's `run` uses these; the app shares this module
+pub(crate) use util::{is_mcp_mode, output_budget};
+#[allow(unused_imports)]
+pub use structured::{run_op_json, JSON_OPS};
 #[allow(unused_imports)]
 pub use check::{check, check_failed, CheckOpts};
 #[allow(unused_imports)]
@@ -80,6 +86,7 @@ pub const AGENT_HINT: &str = r##"Vireo `vx`: token-lean code tools (MCP `mcp__vx
 - replace <old> <new> [path] [-g G] [-r] [--dry-run] [--expected N] (MCP: `rules: [{old, new, regex?}]`)
 - apply [--file F] [--partial]: atomic multi-file patch. On partial failure, valid hunks stage under `patch_id` — retry only failed hunks with `{patch_id, fix: {"7": "..."}, drop: [...]}`.
 - undo [steps] [path] (atomic rollback of last vx edit/apply/replace/ast/create) · symbol · create · ast '<pat>' [inside|has|not|kind] [-r '<rewrite>' [--dry-run stages patch_id]]
+- run {script} (`vx run -e '<js>'`): ONE JavaScript program calling vx ops as functions (`vx.search(...)`, `vx.json.xref(...)`, `vx.all([...])`, `await` ok) that returns only what you `return`; use it to chain search → filter → view → edit in a single call
 - check [cmd...] (focus:"changed" | test_for:"file|sym" | action:"list"|"cancel") · release [status|preflight|notes|bump|draft|publish|verify|body] (`verify` says pending until CI/the release finishes)
 Lines `N|code` in view/search/git are implicitly hash-bound to `@rN` in the session journal, so plain line numbers auto-relocate safely across edits without re-reading. `vx help` has details."##;
 
@@ -123,6 +130,16 @@ pub fn run_op_persistent(ws: &Path, op: &str, a: &Value) -> Result<String, Strin
         Some(file) => run_op_persistent_at(ws, &file, op, a),
         None => run_op(ws, op, a),
     }
+}
+
+/// Run `f` with the workspace's persisted edit journal loaded, saving it afterwards (see [`run_op_persistent`]).
+#[allow(dead_code)] // only the `vx` binary calls it; the app shares this module
+pub fn with_persisted_journal<T>(ws: &Path, f: impl FnOnce() -> T) -> T {
+    let Some(file) = journal::persist_file(ws) else { return f() };
+    journal::load_persisted(&file);
+    let out = f();
+    journal::save_persisted(&file);
+    out
 }
 
 pub(crate) fn run_op_persistent_at(ws: &Path, file: &Path, op: &str, a: &Value) -> Result<String, String> {
@@ -613,6 +630,24 @@ pub fn run_op_string(ws: &Path, op: &str, a: &Value) -> String {
 #[allow(dead_code)]
 pub fn describe() -> Value {
     json!({ "hint": AGENT_HINT })
+}
+
+/// Latest undo transaction id for `ws`; pair with [`undo_since`] to count writes even when the undo stack is full.
+#[allow(dead_code)] // only the `vx` bin's `run` calls it; the app shares this module
+pub fn undo_mark(ws: &Path) -> usize {
+    journal::undo_mark(ws)
+}
+
+/// Undoable operations still on `ws`'s stack recorded after `mark`.
+#[allow(dead_code)] // only the `vx` bin's `run` calls it; the app shares this module
+pub fn undo_since(ws: &Path, mark: usize) -> usize {
+    journal::undo_since(ws, mark)
+}
+
+/// Roll back the last `steps` recorded operations (`run { rollback_on_error }`).
+#[allow(dead_code)]
+pub fn undo_steps(ws: &Path, steps: usize, cwd: Option<&Path>) -> Result<String, String> {
+    journal::undo(ws, steps, None, cwd, false, false, false)
 }
 
 /// Accepts the parameter names other agents' tools use (Claude Code, OpenCode, Cursor, ...) so a

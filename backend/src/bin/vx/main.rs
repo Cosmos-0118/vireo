@@ -6,6 +6,7 @@ mod code_intel;
 
 mod help;
 mod mcp;
+mod script;
 
 use help::{HELP, HELP_APPLY, USAGE};
 use serde_json::{json, Value};
@@ -147,6 +148,9 @@ fn flag_takes_value(cmd: &str, flag: &str) -> bool {
                 | "--text"
                 | "--file"
                 | "-f"
+                | "--eval"
+                | "-e"
+                | "--code"
                 | "--glob"
                 | "-g"
                 | "--path"
@@ -274,6 +278,7 @@ fn main() {
             "--remove" | "--del" | "--rm" => "--delete",
             "--overwrite" => "--force",
             "-f" => "--file",
+            "-e" | "--code" if cmd == "run" => "--eval",
             "-g" => "--glob",
             "-p" => "--path",
             "--dir" if matches!(cmd, "search" | "replace") => "--path",
@@ -302,13 +307,14 @@ fn main() {
         "git" => &["--path", "--target", "--base", "--staged", "--stat", "--limit", "--message", "--include-untracked"],
         "undo" => &["--steps", "--path", "--list", "--dry-run", "--force"],
         "apply" => &["--file", "--dry-run", "--partial"],
+        "run" => &["--file", "--eval", "--read-only", "--timeout", "--rollback-on-error"],
         "replace" => &["--path", "--glob", "--regex", "--dry-run", "--expected", "--all-files", "--old-file", "--new-file"],
         "edit" => &["--text", "--file", "--delete", "--insert-after", "--insert-before"],
         "symbol" => &["--text", "--file", "--replace", "--insert-after", "--delete"],
         "create" => &["--text", "--file", "--force"],
         "ast" => &["-r", "--rewrite", "-l", "--lang", "--dry-run", "--inside", "--has", "--not", "--kind"],
         "check" => &["--cmd", "--timeout", "--raw", "--warnings", "--dir", "--focus", "--test-for", "--action", "--job"],
-        "mcp" => &["--workspace", "--read-only", "--allow-dir"],
+        "mcp" => &["--workspace", "--read-only", "--code-mode", "--allow-dir"],
         "release" => &[
             "--version", "--dry-run", "--skip-tests", "--write", "--changelog", "--notes-file", "--publish", "--no-push",
             "--asset", "--only", "--json", "--tag",
@@ -390,7 +396,8 @@ fn main() {
             .or_else(|| std::env::var_os("VIREO_WORKSPACE").map(PathBuf::from).filter(|w| w.is_dir()));
         let locked = explicit.is_some();
         let target_ws = explicit.unwrap_or(ws);
-        mcp::run_mcp(&target_ws, has("--read-only"), locked);
+        let code_mode = has("--code-mode") || std::env::var("VX_CODE_MODE").is_ok_and(|v| matches!(v.trim(), "1" | "true"));
+        mcp::run_mcp(&target_ws, has("--read-only"), code_mode, locked);
         return;
     }
 
@@ -521,6 +528,33 @@ fn main() {
                     "dry_run": has("--dry-run"),
                     "force": has("--force"),
                     "cwd": cwd_s,
+                }),
+            )
+        }
+        "run" => {
+            // Inline (`vx run '<js>'`, `-e`/`--eval`/`--code`), a file (`--file`), or stdin.
+            let script = if let Some(opt) = flag(&["--eval"]) {
+                opt.unwrap_or_else(|| fail("Error: --eval requires the JavaScript to run."))
+            } else if let Some(opt) = flag(&["--file"]) {
+                let p = opt.unwrap_or_else(|| fail("Error: --file requires a path."));
+                read_payload_file(&p)
+            } else if !pos.is_empty() {
+                pos.join(" ")
+            } else {
+                stdin_text()
+            };
+            if script.trim().is_empty() {
+                fail("Error: empty script (pass JavaScript inline, with -e, --file, or on stdin). See `vx help`.");
+            }
+            let timeout = flag_val(&["--timeout"]).map(|t| t.parse::<f64>().unwrap_or_else(|_| fail("Error: --timeout takes seconds (1..120).")));
+            (
+                "run",
+                json!({
+                    "script": script,
+                    "cwd": cwd_s,
+                    "timeout": timeout,
+                    "read_only": has("--read-only"),
+                    "rollback_on_error": has("--rollback-on-error"),
                 }),
             )
         }
@@ -667,7 +701,14 @@ fn main() {
         other => fail(&format!("unknown command `{other}`\n{USAGE}")),
     };
 
-    match code_intel::run_op_persistent(&ws, op, &payload) {
+    // `run` is not a `run_op` op (the JS engine lives in this binary only); like every other command
+    // it loads/saves the session journal so anchors survive across `vx` invocations.
+    let res = if op == "run" {
+        code_intel::with_persisted_journal(&ws, || script::run(&ws, &payload))
+    } else {
+        code_intel::run_op_persistent(&ws, op, &payload)
+    };
+    match res {
         Ok(out) => {
             print!("{}", if out.ends_with('\n') { out.as_str() } else { "" });
             if !out.ends_with('\n') {
@@ -760,7 +801,7 @@ mod vx_tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
         let call = |ro: bool, name: &str, args: serde_json::Value| {
-            let r = handle_mcp_request(&ws, ro, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+            let r = handle_mcp_request(&ws, ro, false, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
             (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
         };
         // Mutating stash and publishing are refused in read-only mode, by name.
@@ -785,7 +826,7 @@ mod vx_tests {
             let (_, t) = call(true, name, args.clone());
             assert!(!t.contains("disabled in read-only mode"), "{args}: {t}");
         }
-        let list = handle_mcp_request(&ws, true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        let list = handle_mcp_request(&ws, true, false, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"release") && !names.contains(&"apply"), "{names:?}");
         let git = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "git").unwrap();
@@ -807,7 +848,7 @@ mod vx_tests {
         std::fs::write(ext.join("n.txt"), "needle outside\n").unwrap();
         let file = ext.join("n.txt").to_string_lossy().to_string();
         let call = |name: &str, args: serde_json::Value| {
-            let r = handle_mcp_request(&ws, false, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+            let r = handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
             (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
         };
         let (err, t) = call("view", json!({"path": file}));
@@ -836,15 +877,12 @@ mod vx_tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
         let call = |id: u64, name: &str, args: serde_json::Value| {
-            let r = handle_mcp_request(
-                &ws,
-                false,
-                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+            let r = handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
             )
             .unwrap();
             (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
         };
-        let list = handle_mcp_request(&ws, false, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        let list = handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"create") && names.contains(&"ast") && names.contains(&"symbol"), "{names:?}");
 
@@ -876,16 +914,13 @@ mod vx_tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("a.rs"), "fn hi() -> i32 {\n    1\n}\n").unwrap();
 
-        let init = handle_mcp_request(
-            &ws,
-            false,
-            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        let init = handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
         )
         .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        assert!(handle_mcp_request(&ws, false, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
+        assert!(handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
 
-        let list = handle_mcp_request(&ws, false, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        let list = handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
         let names: Vec<&str> = list["result"]["tools"]
             .as_array()
             .unwrap()
@@ -904,7 +939,7 @@ mod vx_tests {
             "{names:?}"
         );
 
-        let ro_list = handle_mcp_request(&ws, true, &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
+        let ro_list = handle_mcp_request(&ws, true, false, &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
         let ro_names: Vec<&str> = ro_list["result"]["tools"]
             .as_array()
             .unwrap()
@@ -922,40 +957,71 @@ mod vx_tests {
             "{ro_names:?}"
         );
 
-        let v = handle_mcp_request(
-            &ws,
-            false,
-            &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"view","arguments":{"path":"a.rs"}}}),
+        let v = handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"view","arguments":{"path":"a.rs"}}}),
         )
         .unwrap();
         let txt = v["result"]["content"][0]["text"].as_str().unwrap();
         let l2 = txt.lines().nth(2).unwrap().split('|').next().unwrap();
         let patch = format!("*** Begin Patch\n*** Update File: a.rs\n@@ {l2}\n+    42\n*** End Patch\n");
-        let a = handle_mcp_request(
-            &ws,
-            false,
-            &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"apply","arguments":{"patch":patch}}}),
+        let a = handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"apply","arguments":{"patch":patch}}}),
         )
         .unwrap();
         assert_eq!(a["result"]["isError"], false, "{a}");
         assert!(std::fs::read_to_string(ws.join("a.rs")).unwrap().contains("42"));
 
         // Replace via MCP works cleanly.
-        let r = handle_mcp_request(
-            &ws,
-            false,
-            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"replace","arguments":{"old":"42","new":"99","path":"a.rs"}}}),
+        let r = handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"replace","arguments":{"old":"42","new":"99","path":"a.rs"}}}),
         )
         .unwrap();
         assert_eq!(r["result"]["isError"], false, "{r}");
         assert!(std::fs::read_to_string(ws.join("a.rs")).unwrap().contains("99"));
 
-        let blocked = handle_mcp_request(
-            &ws,
-            true,
-            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"replace","arguments":{"old":"a","new":"b","path":"a.rs"}}}),
+        let blocked = handle_mcp_request(&ws, true, false, &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"replace","arguments":{"old":"a","new":"b","path":"a.rs"}}}),
         )
         .unwrap();
         assert_eq!(blocked["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_run_executes_scripts_and_read_only_servers_cannot_write_through_it() {
+        let ws = std::env::temp_dir().join(format!("vireo-mcp-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.rs"), "fn hi() -> i32 {\n    1\n}\n").unwrap();
+        let call = |ro: bool, cm: bool, args: serde_json::Value| {
+            let r = handle_mcp_request(&ws, ro, cm, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":args}})).unwrap();
+            (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+        };
+        // Code mode only changes `tools/list`: `run` and the plain tools still answer.
+        let (err, t) = call(false, true, json!({"script": "return vx.json.outline({path: 'a.rs'}).symbols.map(s => s.name);"}));
+        assert!(!err && t.starts_with("[\n \"hi\"\n]") && t.contains("[run: 1 vx call(s)"), "{t}");
+        let (err, t) = call(false, false, json!({"script": "vx.edit({path: 'a.rs', at: '2', new_text: '    2'}); return await vx.view('a.rs');"}));
+        assert!(!err && t.contains("2|    2") && t.contains("1 write(s)"), "{t}");
+        // A failing script is an MCP error; the message keeps the script's line number.
+        let (err, t) = call(false, false, json!({"script": "\nthrow new Error('nope')"}));
+        assert!(err && t.contains("Error: script error: Error: nope") && t.contains("script:2"), "{t}");
+        // `read_only` servers force read-only scripts even when the call asks otherwise.
+        let (err, t) = call(true, false, json!({"script": "try { vx.edit({path: 'a.rs', at: '2', new_text: 'x'}); return 'wrote'; } catch (e) { return e.message; }", "read_only": false}));
+        assert!(!err && t.starts_with("vx.edit is disabled in read-only mode"), "{t}");
+        let (_, t) = call(true, false, json!({"script": "return vx.json.view({path: 'a.rs', target: '2'}).lines[0].text;"}));
+        assert!(t.starts_with("    2\n"), "{t}");
+        assert!(std::fs::read_to_string(ws.join("a.rs")).unwrap().contains("    2"));
+        // Per-call read_only on a read-write server.
+        let (_, t) = call(false, false, json!({"script": "try { vx.create({path: 'z.rs', content: ''}); return 'wrote'; } catch (e) { return e.message; }", "read_only": true}));
+        assert!(t.starts_with("vx.create is disabled in read-only mode") && !ws.join("z.rs").exists(), "{t}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn run_cli_flags_take_values_and_are_documented() {
+        for f in ["-e", "--eval", "--code", "--file", "-f", "--timeout"] {
+            assert!(flag_takes_value("run", f), "{f}");
+        }
+        assert!(!flag_takes_value("run", "--read-only") && !flag_takes_value("run", "--rollback-on-error"));
+        assert!(looks_like_flag("--rollback-on-error") && looks_like_flag("-e"));
+        for needle in ["vx run", "--read-only", "--timeout", "--rollback-on-error", "--code-mode", "-e"] {
+            assert!(HELP.contains(needle) && USAGE.contains(needle), "{needle}");
+        }
+        assert!(code_intel::AGENT_HINT.contains("run {script}") && USAGE.contains("|run|"));
     }
 }

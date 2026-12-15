@@ -5,13 +5,70 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::RwLock;
 use std::path::{Path, PathBuf};
 
-use super::code_intel;
+use super::{code_intel, script};
 
 /// Sent in the MCP `initialize` reply and shown in every session, so it stays a short pointer;
 /// argument shapes and edge cases live in each tool's schema, which hosts load only on use.
-const MCP_INSTRUCTIONS: &str = "vx: repo map/search/view/xref/git/explore, anchored edits, undo, and build checks. Schemas may be deferred: load map, search, view, xref, git, explore, edit, apply, check together before first use. Lines `N|code` are implicitly hash-bound to `@rN` in the session journal, so plain line numbers auto-relocate across edits without re-reading; `N#hh` and `N@rV` also work. `search`/`view` accept `allow_outside: true` for read-only access to an absolute path outside the workspace (writes never do). Wrong or missing workspace (results from an IDE install folder, `path is outside the workspace`)? Pass `workspace: \"<absolute repo dir>\"` on any call (not allowed when the server is pinned), or run the `vx` CLI from a shell inside the repo; don't fall back to raw grep/cat.";
+const MCP_INSTRUCTIONS: &str = "vx: repo map/search/view/xref/git/explore, anchored edits, undo, and build checks. Schemas may be deferred: load map, search, view, xref, git, explore, edit, apply, check together before first use. Lines `N|code` are implicitly hash-bound to `@rN` in the session journal, so plain line numbers auto-relocate across edits without re-reading; `N#hh` and `N@rV` also work. `search`/`view` accept `allow_outside: true` for read-only access to an absolute path outside the workspace (writes never do). `run` takes ONE JavaScript program that calls these ops as functions (`vx.search(...)`, `vx.json.xref(...)`, `vx.all([...])`) and returns only what it returns: use it to chain several steps without round-trips. Wrong or missing workspace (results from an IDE install folder, `path is outside the workspace`)? Pass `workspace: \"<absolute repo dir>\"` on any call (not allowed when the server is pinned), or run the `vx` CLI from a shell inside the repo; don't fall back to raw grep/cat.";
 
-pub fn mcp_tools(read_only: bool) -> Value {
+/// TypeScript view of the `vx` object a `run` script sees. Compact on purpose: this is the whole
+/// per-session cost of code mode, and it is the only documentation the model gets.
+const RUN_DECLS_COMMON: &str = "\
+declare const vx: {
+  /** Structured results (native objects, no text parsing). `rev` is the file revision `@rN`. */
+  json: {
+    search(a: {query: string, path?: string, glob?: string, literal?: boolean, ignore_case?: boolean, files_only?: boolean, limit?: number}): {hits: {file: string, rev: number, line: number, text: string}[], truncated: boolean} | {files: {file: string, count: number}[], truncated: boolean};
+    xref(a: {symbol: string, mode?: 'def'|'refs'|'callers'|'callees'|'impact', path?: string, limit?: number}): {defs: {file: string, line: number, end: number, kind: string, name: string, sig: string}[]} | {hits: {file: string, rev: number, line: number, role: string, fn: string|null, text: string}[], truncated: boolean} | {calls: string[], types: string[], text: string} | {callers: {file: string, line: number, fn: string|null}[], tests: string[], suggested_cmd: string|null, text: string};
+    outline(a: {path: string}): {path: string, rev: number, symbols: {name: string, qualified: string, kind: string, container: string|null, start: number, end: number, depth: number, sig: string}[]};
+    view(a: {path: string, target?: string, offset?: number, limit?: number}): {path: string, rev: number, total_lines: number, start_line: number, end_line: number, truncated: boolean, lines: {line: number, text: string}[]};
+    map(a?: {query?: string, dir?: string, limit?: number}): {files: {file: string, symbols: string[]}[], truncated: boolean};
+    git(a?: {action?: 'status'|'log'|'diff'|'show'|'blame', path?: string, stat?: boolean, limit?: number}): {branch: string|null, entries: {status: string, path: string}[]} | {commits: {hash: string, subject: string}[]} | {files: {file: string, changes: string}[]} | {text: string};
+  };
+  /** Run calls concurrently when all are read-only (in order otherwise). `ops` are [name, args] or {op, ...args}; name may be 'json.search' etc. Max 32. */
+  all(calls: ([string, object?] | {op: string})[]): any[];
+  allSettled(calls: ([string, object?] | {op: string})[]): ({ok: true, value: any} | {ok: false, error: string})[];
+  /** Parse text `# file @rN` + `N|code` output of search/xref/view into hits. */
+  hits(text: string): {file: string, rev: number, line: number, text: string, role?: string, fn?: string|null}[];
+";
+
+const RUN_DECLS_RW: &str = "\
+  /** Same args and exact text as the tool of that name; throws on error. A bare string is the main param: vx.search('foo'). */
+  map(a?: object): string; outline(a: object): string; view(a: object): string; search(a: object): string; xref(a: object): string; git(a?: object): string; explore(a: object): string;
+  edit(a: object): string; apply(a: object): string; replace(a: object): string; symbol(a: object): string; create(a: object): string; check(a?: object): string; ast(a: object): string; undo(a?: object): string;
+};";
+
+const RUN_DECLS_RO: &str = "\
+  /** Same args and exact text as the tool of that name; throws on error. Read-only: edit/apply/replace/symbol/create/undo/check/ast rewrite/git stash push|pop|apply|drop are disabled. */
+  map(a?: object): string; outline(a: object): string; view(a: object): string; search(a: object): string; xref(a: object): string; git(a?: object): string; explore(a: object): string; ast(a: object): string;
+};";
+
+const RUN_NOTES: &str = "\
+Run ONE async JavaScript function body (`return` the result; `await` is optional) that chains vx ops locally; only what you return comes back, so filter and summarize in code. Each vx call may return up to 256 KB to your script; only the final output is capped (~9 KB over MCP). Plain line numbers from vx results are valid edit anchors. No fs/network/require. Max 200 vx calls; `timeout` (default 15, max 120) counts JavaScript time only.\nExample: const r = vx.json.search({query: 'TODO', files_only: true}); const v = vx.json.view({path: r.files[0].file, target: '1..40'}); return {files: r.files.length, first: v.lines[0].text};";
+
+/// The single `run` tool (code mode). `read_only` servers get the read-only declarations.
+fn run_tool(read_only: bool) -> Value {
+    let decls = if read_only { RUN_DECLS_RO } else { RUN_DECLS_RW };
+    let mut props = json!({
+        "script": { "type": "string", "description": "JavaScript async function body; `return` the result" },
+        "timeout": { "type": "number", "description": "Seconds of JavaScript execution allowed (default 15, max 120); time inside vx calls does not count" },
+        "read_only": { "type": "boolean", "description": "Disable every vx op that writes (edit, apply, replace, symbol, create, undo, check, git stash push|pop|apply|drop, ast rewrite)" }
+    });
+    if !read_only {
+        props["rollback_on_error"] = json!({ "type": "boolean", "description": "If the script throws after writing, undo those writes automatically" });
+    }
+    json!({
+        "name": "run",
+        "description": format!("{RUN_NOTES}\n```ts\n{RUN_DECLS_COMMON}{decls}\n```"),
+        "inputSchema": { "type": "object", "properties": props, "required": ["script"] },
+        "annotations": { "readOnlyHint": read_only }
+    })
+}
+
+/// `code_mode`: expose only `run` (a single small tool definition; every other op is a `vx.*` call).
+pub fn mcp_tools(read_only: bool, code_mode: bool) -> Value {
+    if code_mode {
+        return Value::Array(vec![run_tool(read_only)]);
+    }
     let mut tools = vec![
         json!({
             "name": "map",
@@ -311,10 +368,11 @@ pub fn mcp_tools(read_only: bool) -> Value {
             "annotations": { "readOnlyHint": true }
         }));
     }
+    tools.push(run_tool(read_only));
     Value::Array(tools)
 }
 
-pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Value> {
+pub fn handle_mcp_request(ws: &Path, read_only: bool, code_mode: bool, req: &Value) -> Option<Value> {
     let method = req["method"].as_str().unwrap_or("");
     let id = req.get("id").cloned();
     // JSON-RPC notifications have no `id` and expect no reply.
@@ -335,7 +393,7 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
             }))
         }
         "ping" => ok(json!({})),
-        "tools/list" => ok(json!({ "tools": mcp_tools(read_only) })),
+        "tools/list" => ok(json!({ "tools": mcp_tools(read_only, code_mode) })),
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or("");
             let mut args = req["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -355,8 +413,14 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
                     o.insert("source".into(), json!("agent"));
                 }
             }
+            if name == "run" && read_only {
+                // A read-only server only ever runs read-only scripts.
+                if let Some(o) = args.as_object_mut() {
+                    o.insert("read_only".into(), json!(true));
+                }
+            }
             let is_ro_ast = name == "ast" && args.get("rewrite").and_then(|v| v.as_str()).is_none_or(|r| r.is_empty());
-            let allowed_ro = matches!(name, "map" | "view" | "search" | "xref" | "explore")
+            let allowed_ro = matches!(name, "map" | "view" | "search" | "xref" | "explore" | "run")
                 || is_ro_ast
                 || (name == "git" && is_ro_git(&args))
                 || (name == "release" && matches!(release_action(&args), "status" | "verify" | "activity" | "body"));
@@ -373,7 +437,7 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
             }
             let (op, payload) = match name {
                 "view" if args["outline"].as_bool() == Some(true) => ("outline", args),
-                "map" | "view" | "search" | "xref" | "git" | "explore" | "undo" | "apply" | "replace" | "edit" | "symbol" | "check" | "create" | "ast" | "release" => (name, args),
+                "map" | "view" | "search" | "xref" | "git" | "explore" | "run" | "undo" | "apply" | "replace" | "edit" | "symbol" | "check" | "create" | "ast" | "release" => (name, args),
                 other => {
                     return ok(json!({
                         "content": [{ "type": "text", "text": format!("Error: unknown tool `{other}`") }],
@@ -381,7 +445,8 @@ pub fn handle_mcp_request(ws: &Path, read_only: bool, req: &Value) -> Option<Val
                     }));
                 }
             };
-            match code_intel::run_op(ws, op, &payload) {
+            let res = if op == "run" { script::run(ws, &payload) } else { code_intel::run_op(ws, op, &payload) };
+            match res {
                 Ok(text) => {
                     // Only runs whose verdict is a pass/fail report: `notes`/`body`/`status` echo commit text.
                     let verdict = op == "check"
@@ -422,7 +487,7 @@ fn is_ro_git(args: &Value) -> bool {
 /// Tools that never write source files. They run on worker threads so a slow `check` (or a big
 /// `search`) can't block the requests queued behind it on the single stdio pipe. A mutating
 /// `git stash` stays on the serialized main loop.
-fn runs_concurrently(req: &Value) -> bool {
+fn runs_concurrently(req: &Value, read_only: bool) -> bool {
     let p = &req["params"];
     let name = p["name"].as_str();
     let args = &p["arguments"];
@@ -431,6 +496,8 @@ fn runs_concurrently(req: &Value) -> bool {
             || args["dry_run"].as_bool() == Some(true));
     req["method"] == "tools/call"
         && (matches!(name, Some("map" | "view" | "search" | "check" | "xref" | "explore"))
+            // A read-only script cannot write, so it may overlap other calls; a read-write one stays serialized.
+            || (name == Some("run") && (read_only || args["read_only"].as_bool() == Some(true)))
             || (name == Some("git") && is_ro_git(args))
             || ro_ast
             // Read-only release stages (preflight can run a long build) must not block the pipe.
@@ -617,7 +684,7 @@ fn tool_error(id: &Value, text: &str) -> Value {
 /// `roots/list` when the client offers it), an explicit `workspace` argument, and, for a launch
 /// folder that isn't a project (an IDE's install folder), the repo of the first absolute path in a
 /// tool call.
-pub fn run_mcp(ws: &Path, read_only: bool, locked: bool) {
+pub fn run_mcp(ws: &Path, read_only: bool, code_mode: bool, locked: bool) {
     code_intel::set_mcp_mode(true);
     let stdin = std::io::stdin();
     let root = RwLock::new(Root { path: ws.to_path_buf(), confirmed: locked || looks_like_project(ws), locked });
@@ -658,16 +725,16 @@ pub fn run_mcp(ws: &Path, read_only: bool, locked: bool) {
         }
         let cur: PathBuf = root.read().map(|r| r.path.clone()).unwrap_or_default();
         match parsed {
-            Ok(req) if runs_concurrently(&req) => {
+            Ok(req) if runs_concurrently(&req, read_only) => {
                 workers.retain(|h| !h.is_finished());
                 workers.push(std::thread::spawn(move || {
-                    if let Some(r) = handle_mcp_request(&cur, read_only, &req) {
+                    if let Some(r) = handle_mcp_request(&cur, read_only, code_mode, &req) {
                         send(&r);
                     }
                 }));
             }
             Ok(req) => {
-                if let Some(r) = handle_mcp_request(&cur, read_only, &req) {
+                if let Some(r) = handle_mcp_request(&cur, read_only, code_mode, &req) {
                     if !send(&r) {
                         break;
                     }
@@ -771,10 +838,49 @@ mod root_tests {
             ("edit", json!({}), false),
             ("search", json!({"query": "x"}), true),
         ] {
-            assert_eq!(runs_concurrently(&req(name, args.clone())), expect, "{name} {args}");
+            assert_eq!(runs_concurrently(&req(name, args.clone()), false), expect, "{name} {args}");
         }
         assert_eq!(release_action(&json!({"subcommand": "verify"})), "verify");
         assert_eq!(release_action(&json!({"action": "notes", "command": "x"})), "notes");
+    }
+
+    #[test]
+    fn run_overlaps_other_calls_only_when_it_cannot_write() {
+        let req = |args: Value| json!({"method": "tools/call", "params": {"name": "run", "arguments": args}});
+        assert!(!runs_concurrently(&req(json!({"script": "1"})), false));
+        assert!(!runs_concurrently(&req(json!({"script": "1", "read_only": false})), false));
+        assert!(runs_concurrently(&req(json!({"script": "1", "read_only": true})), false));
+        assert!(runs_concurrently(&req(json!({"script": "1"})), true));
+    }
+
+    #[test]
+    fn code_mode_lists_only_run_and_read_only_run_declares_only_reads() {
+        let names = |v: &Value| -> Vec<String> { v.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect() };
+        let list = |ro: bool, cm: bool| {
+            let r = handle_mcp_request(Path::new("."), ro, cm, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+            r["result"]["tools"].clone()
+        };
+        // Code mode: one tool, small enough to be the whole per-session schema cost.
+        for ro in [false, true] {
+            let tools = list(ro, true);
+            assert_eq!(names(&tools), ["run"]);
+            let d = tools[0]["description"].as_str().unwrap();
+            assert!(d.len() < 4_800, "run description is {} bytes", d.len());
+            assert!(d.contains("declare const vx") && d.contains("json: {") && d.contains("allSettled") && d.contains("hits(text"), "{d}");
+            assert_eq!(tools[0]["annotations"]["readOnlyHint"], ro);
+        }
+        // Normal and read-only servers both carry `run`; the read-only one is marked and declares no writes.
+        let rw = list(false, false);
+        assert!(names(&rw).contains(&"run".to_string()) && names(&rw).contains(&"edit".to_string()));
+        let rw_desc = rw.as_array().unwrap().iter().find(|t| t["name"] == "run").unwrap()["description"].as_str().unwrap().to_string();
+        assert!(rw_desc.contains("edit(a: object)") && rw_desc.contains("undo(a?: object)"));
+        let ro = list(true, false);
+        let ro_run = ro.as_array().unwrap().iter().find(|t| t["name"] == "run").unwrap();
+        assert_eq!(ro_run["annotations"]["readOnlyHint"], true);
+        let ro_desc = ro_run["description"].as_str().unwrap();
+        assert!(!ro_desc.contains("edit(a: object)") && !ro_desc.contains("apply(a: object)") && ro_desc.contains("search(a: object)"));
+        assert!(ro_run["inputSchema"]["properties"].get("rollback_on_error").is_none());
+        assert!(!names(&ro).contains(&"edit".to_string()));
     }
 
     #[test]
@@ -797,7 +903,7 @@ mod root_tests {
         std::fs::write(ws.join("a.txt"), "2").unwrap();
         sh(&["commit", "-qam", "✖ fix: a subject that starts with a cross"]);
         let call = |action: &str| {
-            let r = handle_mcp_request(&ws, false, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"release","arguments":{"action": action, "version": "0.1.1"}}})).unwrap();
+            let r = handle_mcp_request(&ws, false, false, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"release","arguments":{"action": action, "version": "0.1.1"}}})).unwrap();
             (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
         };
         let (err, t) = call("notes");

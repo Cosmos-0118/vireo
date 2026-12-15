@@ -6,9 +6,11 @@ use std::path::Path;
 use super::doc::{hl, plain_line, read_doc_ext, Doc};
 use super::journal;
 use super::symbols::{enclosing_symbol, find_symbol, lang_for, outline_budget_ext, qualified, symbols, Lang, Sym};
-use super::util::{is_external_note, output_budget, water_fill_budgets};
+use super::util::{in_script_budget, is_external_note, output_budget, water_fill_budgets};
 
 pub(crate) const MAX_VIEW_LINES: usize = 500;
+/// Line cap of a `view` made from inside a `run` script.
+pub(crate) const MAX_SCRIPT_VIEW_LINES: usize = 2_500;
 /// One minified/generated line must not eat the whole budget (the hash stays that of the full line).
 const MAX_LINE_CHARS: usize = 2_000;
 
@@ -230,7 +232,9 @@ pub fn view(ws: &Path, path: &str, target: Option<&str>, cwd: Option<&Path>) -> 
 }
 
 pub fn view_with_opts(ws: &Path, path: &str, target: Option<&str>, cwd: Option<&Path>, opts: ViewOpts) -> Result<String, String> {
-    view_budget(ws, path, target, cwd, MAX_VIEW_LINES, output_budget(), opts)
+    // A script reads big files into JS memory, so it gets more than one screen (still byte-capped).
+    let max_lines = if in_script_budget() { MAX_SCRIPT_VIEW_LINES } else { MAX_VIEW_LINES };
+    view_budget(ws, path, target, cwd, max_lines, output_budget(), opts)
 }
 
 /// [`view`] with an explicit per-file line/byte budget (a batch splits one budget across files).

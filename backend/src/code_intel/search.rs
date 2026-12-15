@@ -9,6 +9,7 @@
 //!   `-l`/`--files` (file hit counts), and `--limit N`.
 
 use regex::Regex;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -618,14 +619,25 @@ fn clip_hit_line(raw: &str) -> String {
     text
 }
 
-fn search_once(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Result<String, String> {
+/// Asking for a lockfile/bundle/doc by name or glob opts out of the demotion. Negated globs
+/// (`!*.lock`) never count as asking.
+fn wants_noise(scope: &ResolvedScope) -> bool {
+    scope
+        .targets
+        .iter()
+        .chain(scope.globs.iter())
+        .any(|t| !t.starts_with('!') && signal_tier(t.trim_end_matches('/')) >= 2)
+}
+
+/// Hits for `query` over the resolved scope, source before prose before lockfiles (a stable sort
+/// keeps discovery order within a tier). Shared by the text and the structured (`vx.json`) search.
+pub(crate) fn gather_hits(ws: &Path, query: &str, opts: &SearchOpts) -> Result<(Vec<Hit>, ResolvedScope), String> {
     if query.trim().is_empty() {
         return Err("empty query".into());
     }
     let mut scope = resolve_scope(ws, opts.path.as_deref(), &opts.globs, opts.cwd.as_deref(), opts.allow_outside)?;
     // An external (read-only) search is rooted at that directory: hits, globs and context lines are
     // all resolved against it instead of the workspace.
-    let external = scope.root.is_some();
     let root_buf = scope.root.clone();
     let ws = root_buf.as_deref().unwrap_or(ws);
     let mut hits = match run_search_pass(ws, query, &scope.targets, &scope.globs, opts)? {
@@ -669,16 +681,79 @@ fn search_once(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Resu
             }
         }
     };
-    // Asking for a lockfile/bundle/doc by name or glob opts out of the demotion. Stable sort keeps
-    // the original order within each tier. Negated globs (`!*.lock`) never count as asking.
-    let asked_for_noise = scope
-        .targets
-        .iter()
-        .chain(scope.globs.iter())
-        .any(|t| !t.starts_with('!') && signal_tier(t.trim_end_matches('/')) >= 2);
-    if !asked_for_noise {
+    if !wants_noise(&scope) {
         hits.sort_by_key(|h| signal_tier(&h.0));
     }
+    Ok((hits, scope))
+}
+
+/// Structured `search`: `{hits: [{file, rev, line, text}], truncated}` or, with `files_only`,
+/// `{files: [{file, count}], truncated}`. Shown lines are journaled like the text output, so plain
+/// line numbers from these hits work as `edit` anchors.
+#[allow(dead_code)] // `vx run` only
+pub(crate) fn search_json(ws: &Path, query: &str, opts: &SearchOpts) -> Result<Value, String> {
+    let mut res = gather_hits(ws, query, opts);
+    let metachars = query.chars().any(|c| "()[]{}.*+?^$|\\".contains(c));
+    let retry = !opts.literal
+        && metachars
+        && match &res {
+            Ok((h, _)) => h.is_empty(),
+            Err(e) => e.contains("regex"),
+        };
+    if retry {
+        if let Ok(lit) = gather_hits(ws, query, &SearchOpts { literal: true, ..opts.clone() }) {
+            if !lit.0.is_empty() {
+                res = Ok(lit);
+            }
+        }
+    }
+    let (hits, scope) = res?;
+    let limit = opts.limit.clamp(1, 500);
+    if opts.files_only {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for (file, _, _) in &hits {
+            *counts.entry(file.as_str()).or_default() += 1;
+        }
+        let noise = wants_noise(&scope);
+        let mut pairs: Vec<(&str, usize)> = counts.into_iter().collect();
+        pairs.sort_by(|a, b| {
+            let tier = |f: &str| if noise { 0 } else { signal_tier(f) };
+            tier(a.0).cmp(&tier(b.0)).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(b.0))
+        });
+        let files: Vec<Value> = pairs.iter().take(limit).map(|(f, n)| json!({ "file": f, "count": n })).collect();
+        return Ok(json!({ "files": files, "truncated": pairs.len() > limit }));
+    }
+    let external = scope.root.is_some();
+    let base = scope.root.clone().unwrap_or_else(|| ws.to_path_buf());
+    let shown = &hits[..hits.len().min(limit)];
+    let mut revs: BTreeMap<&str, usize> = BTreeMap::new();
+    if !external {
+        let mut rows: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (file, line, _) in shown {
+            rows.entry(file.as_str()).or_default().push(line.saturating_sub(1));
+        }
+        for (file, rows) in rows {
+            let full = base.join(file);
+            if let Some(rev) = std::fs::read_to_string(&full).ok().and_then(|t| journal::note_shown(&full, &Doc::parse(&t), &rows)) {
+                revs.insert(file, rev);
+            }
+        }
+    }
+    let list: Vec<Value> = shown
+        .iter()
+        .map(|(file, line, text)| {
+            json!({ "file": file, "rev": revs.get(file.as_str()).copied().unwrap_or(0), "line": line, "text": clip_hit_line(text.trim_end_matches('\r')) })
+        })
+        .collect();
+    Ok(json!({ "hits": list, "truncated": hits.len() > limit }))
+}
+
+fn search_once(ws: &Path, query: &str, opts: &SearchOpts, budget: usize) -> Result<String, String> {
+    let (mut hits, scope) = gather_hits(ws, query, opts)?;
+    let external = scope.root.is_some();
+    let root_buf = scope.root.clone();
+    let ws = root_buf.as_deref().unwrap_or(ws);
+    let asked_for_noise = wants_noise(&scope);
 
     let mut res = String::new();
     for n in &scope.notes {

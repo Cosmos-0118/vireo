@@ -759,6 +759,24 @@ fn undo_table() -> &'static Mutex<HashMap<String, Vec<UndoTx>>> {
     U.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Latest undo transaction id recorded for `ws` (0 when none); monotonic across rotations.
+pub(crate) fn undo_mark(ws: &Path) -> usize {
+    undo_table()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key(ws)).and_then(|s| s.last()).map(|tx| tx.id))
+        .unwrap_or(0)
+}
+
+/// Number of undoable operations still on `ws`'s undo stack that were recorded after `mark`.
+pub(crate) fn undo_since(ws: &Path, mark: usize) -> usize {
+    undo_table()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key(ws)).map(|s| s.iter().filter(|tx| tx.id > mark).count()))
+        .unwrap_or(0)
+}
+
 /// Record a completed mutating operation so `undo` can roll it back atomically.
 pub(crate) fn record_undo(ws: &Path, label: String, files: Vec<UndoEntry>) {
     if files.is_empty() {

@@ -71,6 +71,109 @@ pub fn git_op(ws: &Path, action: &str, opts: &GitOpts, cwd: Option<&Path>) -> Re
     git_op_budget(ws, action, opts, cwd, output_budget())
 }
 
+/// The workspace-relative `path` of a git call. History commands may name a file that no longer
+/// exists on disk (deleted/renamed) as long as git knows it.
+fn resolve_rel_path(ws: &Path, cwd: Option<&Path>, act: &str, opts: &GitOpts) -> Result<Option<String>, String> {
+    let Some(p) = opts.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else { return Ok(None) };
+    match resolve_existing(ws, cwd, p, true, true) {
+        Ok((full, _)) => Ok(Some(rel_of(ws, &full))),
+        Err(e) if matches!(act, "diff" | "log" | "show") => match resolve_with_cwd(ws, cwd, p) {
+            Ok(full) if !full.exists() => {
+                let rel = rel_of(ws, &full);
+                let known = run_git(ws, &["log", "--all", "-n1", "--format=%h", "--", &rel]).is_ok_and(|o| !o.trim().is_empty());
+                if known { Ok(Some(rel)) } else { Err(e) }
+            }
+            _ => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Structured git for scripts: `status` -> `{branch, entries: [{status, path}]}`, `log` ->
+/// `{commits: [{hash, subject}]}`, `diff` with `stat` -> `{files: [{file, changes}]}`; everything
+/// else (full patches, blame, show, stash) -> `{text}`.
+#[allow(dead_code)] // `vx run` only
+pub(crate) fn git_json(ws: &Path, action: &str, opts: &GitOpts, cwd: Option<&Path>) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let act = action.trim().to_ascii_lowercase();
+    let act = if act.is_empty() { "status" } else { act.as_str() };
+    let structured = match act {
+        "status" | "log" => true,
+        "diff" => opts.stat,
+        _ => false,
+    };
+    if !structured {
+        return git_op_budget(ws, act, opts, cwd, output_budget()).map(|text| json!({ "text": text }));
+    }
+    for r in [opts.base.as_deref(), opts.target.as_deref()].into_iter().flatten() {
+        if !matches!(r.trim(), "--staged" | "--cached") {
+            safe_rev(r)?;
+        }
+    }
+    let rel_path = resolve_rel_path(ws, cwd, act, opts)?;
+    let mut args: Vec<String> = match act {
+        "status" => vec!["status".into(), "--porcelain=v1".into(), "-b".into(), "-uall".into()],
+        "log" => vec![
+            "log".into(),
+            format!("-n{}", if opts.limit == 0 { 15 } else { opts.limit.clamp(1, 100) }),
+            "--format=%h%x09%s".into(),
+        ],
+        _ => vec!["diff".into(), "--no-color".into(), "--numstat".into()],
+    };
+    let base = opts.base.as_deref().map(str::trim).filter(|b| !b.is_empty());
+    if act == "diff" {
+        if opts.staged || matches!(base, Some("staged" | "--staged" | "--cached")) {
+            args.push("--cached".into());
+        } else if let Some(b) = base {
+            args.push(b.to_string());
+        }
+    } else if act == "log" {
+        if let Some(b) = base {
+            args.push(b.to_string());
+        }
+    }
+    if let Some(p) = rel_path {
+        args.push("--".into());
+        args.push(p);
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let raw = run_git(ws, &arg_refs)?;
+    Ok(match act {
+        "status" => {
+            let mut lines = raw.lines();
+            let branch = lines
+                .next()
+                .and_then(|l| l.strip_prefix("## "))
+                .map(|b| b.split("...").next().unwrap_or(b).trim().to_string());
+            let entries: Vec<_> = lines
+                .filter(|l| l.len() >= 4)
+                .map(|l| json!({ "status": l[..2].trim(), "path": l[3..].trim_matches('"') }))
+                .collect();
+            json!({ "branch": branch, "entries": entries })
+        }
+        "log" => {
+            let commits: Vec<_> = raw
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(hash, subject)| json!({ "hash": hash, "subject": subject }))
+                .collect();
+            json!({ "commits": commits })
+        }
+        _ => {
+            // `added<TAB>deleted<TAB>path` (`-` for binary files).
+            let files: Vec<_> = raw
+                .lines()
+                .filter_map(|l| {
+                    let mut p = l.splitn(3, '\t');
+                    let (a, d, f) = (p.next()?, p.next()?, p.next()?);
+                    Some(json!({ "file": f, "changes": format!("+{a} -{d}") }))
+                })
+                .collect();
+            json!({ "files": files })
+        }
+    })
+}
+
 pub(crate) fn git_op_budget(
     ws: &Path,
     action: &str,
@@ -85,22 +188,7 @@ pub(crate) fn git_op_budget(
             safe_rev(r)?;
         }
     }
-    let rel_path = match opts.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => match resolve_existing(ws, cwd, p, true, true) {
-            Ok((full, _)) => Some(rel_of(ws, &full)),
-            // History commands may name a file that no longer exists on disk (deleted/renamed).
-            Err(e) if matches!(act, "diff" | "log" | "show") => match resolve_with_cwd(ws, cwd, p) {
-                Ok(full) if !full.exists() => {
-                    let rel = rel_of(ws, &full);
-                    let known = run_git(ws, &["log", "--all", "-n1", "--format=%h", "--", &rel]).is_ok_and(|o| !o.trim().is_empty());
-                    if known { Some(rel) } else { return Err(e) }
-                }
-                _ => return Err(e),
-            },
-            Err(e) => return Err(e),
-        },
-        None => None,
-    };
+    let rel_path = resolve_rel_path(ws, cwd, act, opts)?;
     match act {
         "status" => git_status(ws, rel_path.as_deref(), budget),
         "show" => git_show(ws, rel_path.as_deref(), opts, budget),

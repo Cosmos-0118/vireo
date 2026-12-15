@@ -1,6 +1,6 @@
 //! CLI help and usage text for `vx`.
 
-pub const USAGE: &str = "vx <map|outline|view|search|xref|git|undo|apply|replace|edit|symbol|create|ast|check|release|mcp> ...   (vx help for details)\n\
+pub const USAGE: &str = "vx <map|outline|view|search|xref|git|undo|apply|replace|edit|symbol|create|ast|check|run|release|mcp> ...   (vx help for details)\n\
   vx map [query] [--dir D]\n\
   vx outline <file>\n\
   vx view <file> [symbol|@line|A..B,C..D] [--fold] [--hashes] [--allow-outside] [--allow-dir D]  |  vx view <file:A..B> <file2?outline> ...\n\
@@ -15,8 +15,9 @@ pub const USAGE: &str = "vx <map|outline|view|search|xref|git|undo|apply|replace
   vx create <file> [--force] [--text T|--file F]\n\
   vx ast '<pattern>' [--inside P] [--has P] [--not P] [--kind K] [-r '<rewrite>' [--dry-run]] [-l lang] [path]\n\
   vx check [--raw] [--warnings] [--focus changed] [--test-for FILE|SYM] [--timeout S] [--dir D] [--cmd C | cmd args...]\n\
+  vx run '<js>' | -e '<js>' | --file F [--read-only] [--timeout S] [--rollback-on-error]   (one JavaScript program calling vx.* ops; stdin works too)\n\
   vx release [status|preflight|notes|bump|draft|publish|verify|activity|body] [patch|minor|major|prerelease|X.Y.Z] [--dry-run] [--skip-tests] [--write] [--changelog] [--notes-file F] [--publish] [--no-push] [--asset G]... [--only FILE]... [--tag T] [--json]\n\
-  vx mcp [--workspace DIR] [--read-only] [--allow-dir DIR]...";
+  vx mcp [--workspace DIR] [--read-only] [--code-mode] [--allow-dir DIR]...";
 
 pub const HELP: &str = "vx - token-lean code tools: hash-anchored view/edit, atomic patches & replace, smart search, symbol ops, repo map, build check, MCP server\n\
 \n\
@@ -53,8 +54,10 @@ pub const HELP: &str = "vx - token-lean code tools: hash-anchored view/edit, ato
       body <tag>                  release notes of an existing tag (`--tag T` works too)\n\
       activity                    recent release actions (Releases page, agents, CLI), newest first\n\
       Custom version files / assets / checks: `.vireo/release.json` ({\"files\":[{\"path\",\"pattern\"}],\"exclude\":[],\"assets\":[],\"checks\":[],\"mode\":\"ci|gh|local\"}).\n\
-  vx mcp [--workspace DIR] [--read-only] [--allow-dir DIR]...\n\
-                                  stdio MCP JSON-RPC 2.0 server exposing vx tools with zero shell quoting\n\
+  vx run '<js>' | -e '<js>' | --file F [--read-only] [--timeout S] [--rollback-on-error]\n\
+                                  code mode: ONE JavaScript program calls the other ops as functions (`vx.search(...)`, `vx.json.search/xref/outline/view/map/git(...)` returning objects, `vx.all([...])` concurrent reads, `vx.hits(text)`, `await` ok) and only its `return` value is printed. 256 KB per call inside, final output capped like any command; no fs/network; 200 calls; --timeout S (default 15, max 120) counts JS time only; --rollback-on-error undoes the script's writes if it throws\n\
+  vx mcp [--workspace DIR] [--read-only] [--code-mode] [--allow-dir DIR]...\n\
+                                  stdio MCP JSON-RPC 2.0 server exposing vx tools with zero shell quoting; --code-mode (or VX_CODE_MODE=1) lists only `run`\n\
 \n\
 Workflow: map or search -> outline / view (copy N#hh anchors) -> apply / replace / edit / symbol -> check.\n\
 Prefer `vx apply` or `vx replace` over Python/sed scripts for multi-file changes. On Windows, prefer `vx mcp` or `--file F` over piping multi-line code.\n\
