@@ -1301,7 +1301,18 @@ fn hub_bonus(e: &IndexedFile) -> f64 {
     }
 }
 
-pub(crate) fn repo_map_budget(ws: &Path, query: Option<&str>, dir: Option<&str>, max_bytes: usize) -> Result<String, String> {
+/// Files of a `map` call in display order (query-matched or PageRank-ish ranked).
+struct MapRank {
+    entries: Vec<IndexedFile>,
+    /// `(index into entries, score)`, best first.
+    order: Vec<(usize, i64)>,
+    tokens: Vec<String>,
+    dirty: HashSet<String>,
+    root: PathBuf,
+    dir_note: Option<String>,
+}
+
+fn rank_map(ws: &Path, query: Option<&str>, dir: Option<&str>) -> Result<MapRank, String> {
     let mut dir_note: Option<String> = None;
     let root = match dir.filter(|d| !d.trim().is_empty()) {
         Some(d) => {
@@ -1322,12 +1333,6 @@ pub(crate) fn repo_map_budget(ws: &Path, query: Option<&str>, dir: Option<&str>,
         None => ws.to_path_buf(),
     };
     let entries = scan_workspace_index(ws, &root);
-    if entries.is_empty() {
-        return Ok(format!(
-            "No supported source files found in {} (rs, ts, tsx, js, py, go, cs, java, c/cpp, rb, php, kt, sh).",
-            root.display()
-        ));
-    }
     let tokens: Vec<String> = query
         .unwrap_or("")
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -1426,6 +1431,34 @@ pub(crate) fn repo_map_budget(ws: &Path, query: Option<&str>, dir: Option<&str>,
         rest.sort_by(|a, b| b.1.cmp(&a.1).then(entries[a.0].rel.cmp(&entries[b.0].rel)));
         order = merged;
         order.extend(rest);
+    }
+    Ok(MapRank { entries, order, tokens, dirty, root, dir_note })
+}
+
+/// Structured `map` for scripts: `{files: [{file, symbols: [top-level names]}], truncated}`, in the
+/// same order the text map shows them.
+#[allow(dead_code)] // `vx run` only
+pub(crate) fn repo_map_json(ws: &Path, query: Option<&str>, dir: Option<&str>, limit: usize) -> Result<serde_json::Value, String> {
+    let MapRank { entries, order, .. } = rank_map(ws, query, dir)?;
+    let limit = limit.clamp(1, 500);
+    let files: Vec<serde_json::Value> = order
+        .iter()
+        .take(limit)
+        .map(|(i, _)| {
+            let e = &entries[*i];
+            serde_json::json!({ "file": e.rel, "symbols": top_names(&e.syms) })
+        })
+        .collect();
+    Ok(serde_json::json!({ "files": files, "truncated": order.len() > limit }))
+}
+
+pub(crate) fn repo_map_budget(ws: &Path, query: Option<&str>, dir: Option<&str>, max_bytes: usize) -> Result<String, String> {
+    let MapRank { entries, order, tokens, dirty, root, dir_note } = rank_map(ws, query, dir)?;
+    if entries.is_empty() {
+        return Ok(format!(
+            "No supported source files found in {} (rs, ts, tsx, js, py, go, cs, java, c/cpp, rb, php, kt, sh).",
+            root.display()
+        ));
     }
     // A bare `map` is an orientation overview, so keep it short; a query or dir earns more room.
     let narrowed = dir.is_some_and(|d| !d.trim().is_empty());

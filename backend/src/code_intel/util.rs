@@ -21,10 +21,38 @@ pub(crate) fn is_mcp_mode() -> bool {
     MCP_MODE.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    /// Working budget of the current thread while a `run` script is calling `vx.*` (see [`with_output_budget`]).
+    static BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with [`output_budget`] raised (or lowered) to `bytes` on this thread; the previous value is
+/// restored afterwards, even if `f` panics. Scripts use it so intermediate results can be large
+/// while only the script's final value is capped to the caller's real budget.
+#[allow(dead_code)] // only the `vx` bin's `run` calls it; the app shares this module
+pub fn with_output_budget<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUDGET_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(BUDGET_OVERRIDE.with(|c| c.replace(Some(bytes))));
+    f()
+}
+
+/// True inside [`with_output_budget`]: a script is reading, so `view` may return more than one screen.
+pub(crate) fn in_script_budget() -> bool {
+    BUDGET_OVERRIDE.with(|c| c.get()).is_some()
+}
+
 /// Unified byte budget across view, outline, search, map, ast, check, xref, git, and explore.
 /// MCP hosts spill outputs to side files around 10-12 KB, so MCP caps at 9,500 bytes while CLI
-/// allows 16,000 bytes. `VX_MAX_BYTES` overrides either.
+/// allows 16,000 bytes. `VX_MAX_BYTES` overrides either; a script's working budget overrides all.
 pub(crate) fn output_budget() -> usize {
+    if let Some(n) = BUDGET_OVERRIDE.with(|c| c.get()) {
+        return n;
+    }
     if let Ok(v) = std::env::var("VX_MAX_BYTES") {
         if let Ok(n) = v.trim().parse::<usize>() {
             return n.clamp(2_000, 64_000);

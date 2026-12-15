@@ -8,6 +8,7 @@
 //! - `callees`: outgoing calls & workspace types referenced inside the target symbol's body
 //! - `impact`:  direct callers + covering tests + suggested targeted test command
 
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -49,6 +50,9 @@ struct Hit {
     line: usize, // 1-based
     kind: RefKind,
     enclosing: Option<String>,
+    /// Qualified name of the enclosing symbol (structured output, `vx run` only).
+    #[allow(dead_code)]
+    enc_name: Option<String>,
     text: String,
 }
 
@@ -464,6 +468,7 @@ fn scan_file_refs(rel: &str, full: &Path, leaf: &str, want_cont: Option<&str>, c
                             line: row0 + 1,
                             kind: rkind,
                             enclosing: enc_label,
+                            enc_name: enc.map(qualified),
                             text: raw_line.trim().chars().take(140).collect(),
                         });
                     }
@@ -687,6 +692,150 @@ pub(crate) fn find_tests_for(ws: &Path, target: &str, cwd: Option<&Path>) -> (Ve
     (test_files, test_names)
 }
 
+/// `(file, line, enclosing)` of a call site.
+type Site = (String, usize, String);
+
+/// Direct callers of `leaf` split into production and test sites, plus `(file, enclosing)` of tests
+/// that reach it through one of its production callers (only searched when direct tests are few).
+fn impact_data(ws: &Path, leaf: &str, want_cont: Option<&str>, scope: Option<&Path>) -> (Vec<Site>, Vec<Site>, Vec<(String, String)>) {
+    let grouped = collect_refs_parallel(ws, leaf, want_cont, scope, true);
+    let mut prod_callers: Vec<Site> = Vec::new();
+    let mut test_callers: Vec<Site> = Vec::new();
+    let mut caller_names: Vec<String> = Vec::new();
+    for (rel, _, _, hits) in &grouped {
+        for h in hits {
+            let who = h.enclosing.clone().unwrap_or_else(|| format!("line {}", h.line));
+            if h.kind == RefKind::Test || is_test_path(rel) {
+                test_callers.push((rel.clone(), h.line, who));
+            } else {
+                if let Some(enc) = &h.enclosing {
+                    if let Some(nm) = enc.split_whitespace().nth(1) {
+                        let clean = nm.rsplit("::").next().unwrap_or(nm).to_string();
+                        if !caller_names.contains(&clean) {
+                            caller_names.push(clean);
+                        }
+                    }
+                }
+                prod_callers.push((rel.clone(), h.line, who));
+            }
+        }
+    }
+    // 1-hop test discovery via direct callers if no direct test callers found.
+    let mut indirect_tests: Vec<(String, String)> = Vec::new();
+    if test_callers.len() < 5 {
+        for cn in caller_names.iter().take(5) {
+            let sub = collect_refs_parallel(ws, cn, None, None, false);
+            for (rel, _, _, hits) in sub {
+                for h in hits {
+                    if h.kind == RefKind::Test || is_test_path(&rel) {
+                        let label = h.enclosing.unwrap_or_else(|| format!("line {}", h.line));
+                        let pair = (rel.clone(), label);
+                        if !indirect_tests.contains(&pair) {
+                            indirect_tests.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (prod_callers, test_callers, indirect_tests)
+}
+
+/// Structured `xref` for scripts (`vx.json.xref`): the same engine as [`xref_budget`], returned as
+/// data. `def` -> `{defs}`, `refs`/`callers` -> `{hits, truncated}`, `callees` -> `{calls, types, text}`,
+/// `impact` -> `{callers, tests, suggested_cmd, text}`.
+#[allow(dead_code)] // `vx run` only
+pub(crate) fn xref_json(
+    ws: &Path,
+    symbol: &str,
+    mode: &str,
+    path: Option<&str>,
+    cwd: Option<&Path>,
+    limit: usize,
+) -> Result<Value, String> {
+    let symbol = symbol.trim();
+    if symbol.is_empty() {
+        return Err("empty `symbol`".into());
+    }
+    let mode = mode.trim().to_ascii_lowercase();
+    let scope_full = match path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => Some(resolve_existing(ws, cwd, p, true, true)?.0),
+        None => None,
+    };
+    let scope_rel = scope_full.as_deref().map(|p| rel_of(ws, p));
+    let (want_cont, leaf) = split_sym_query(symbol);
+    let limit = limit.clamp(1, 300);
+    match mode.as_str() {
+        "def" | "definition" | "defs" => {
+            let entries = scan_workspace_index(ws, scope_full.as_deref().unwrap_or(ws));
+            let found = find_defs(&entries, symbol, scope_rel.as_deref());
+            let mut by_file: BTreeMap<&str, Vec<&Sym>> = BTreeMap::new();
+            for (rel, sym) in &found {
+                by_file.entry(rel).or_default().push(sym);
+            }
+            for (rel, syms) in &by_file {
+                let full = ws.join(rel);
+                if let Some(doc) = std::fs::read_to_string(&full).ok().map(|t| Doc::parse(&t)) {
+                    let rows: Vec<usize> = syms.iter().map(|s| s.start).collect();
+                    journal::note_shown(&full, &doc, &rows);
+                }
+            }
+            let defs: Vec<Value> = found
+                .iter()
+                .take(limit)
+                .map(|(rel, s)| {
+                    json!({ "file": rel, "line": s.start + 1, "end": s.end + 1, "kind": short_kind(&s.kind), "name": qualified(s), "sig": s.sig })
+                })
+                .collect();
+            Ok(json!({ "defs": defs }))
+        }
+        "" | "refs" | "references" | "callers" => {
+            let grouped = collect_refs_parallel(ws, leaf, want_cont, scope_full.as_deref(), mode == "callers");
+            let total: usize = grouped.iter().map(|g| g.3.len()).sum();
+            let mut out: Vec<Value> = Vec::new();
+            for (rel, full, doc, hits) in &grouped {
+                let room = limit.saturating_sub(out.len());
+                if room == 0 {
+                    break;
+                }
+                let take: Vec<&Hit> = hits.iter().take(room).collect();
+                let rows: Vec<usize> = take.iter().map(|h| h.line - 1).collect();
+                let rev = journal::note_shown(full, doc, &rows).unwrap_or(0);
+                out.extend(take.iter().map(|h| {
+                    json!({ "file": rel, "rev": rev, "line": h.line, "role": h.kind.tag(), "fn": h.enc_name, "text": h.text })
+                }));
+            }
+            Ok(json!({ "hits": out, "truncated": total > limit }))
+        }
+        "callees" => {
+            let entries = scan_workspace_index(ws, ws);
+            let defs = find_defs(&entries, symbol, scope_rel.as_deref());
+            let Some((def_rel, def_sym)) = defs.first().copied() else {
+                return Err(format!("symbol `{symbol}` not found in workspace (pass `path` to narrow)"));
+            };
+            let lang = lang_for(def_rel).ok_or_else(|| format!("unsupported language for {def_rel}"))?;
+            let text = std::fs::read_to_string(ws.join(def_rel)).map_err(|e| format!("cannot read {def_rel}: {e}"))?;
+            let (calls, types) = extract_callees(lang, &text, def_sym.start, def_sym.end, &def_sym.name);
+            let rendered = xref_budget(ws, symbol, "callees", path, cwd, limit, output_budget())?;
+            Ok(json!({ "calls": calls, "types": types, "text": rendered }))
+        }
+        "impact" => {
+            let (prod, tests, indirect) = impact_data(ws, leaf, want_cont, scope_full.as_deref());
+            let callers: Vec<Value> = prod
+                .iter()
+                .take(limit)
+                .map(|(file, line, who)| json!({ "file": file, "line": line, "fn": who.split_whitespace().nth(1) }))
+                .collect();
+            let mut names: Vec<String> = tests.iter().map(|(f, l, who)| format!("{f}:{l} ({who})")).collect();
+            names.extend(indirect.iter().map(|(f, who)| format!("{f} ({who})")));
+            let cmd = (!names.is_empty()).then(|| format!("check {{\"test_for\": \"{symbol}\"}}"));
+            let rendered = xref_budget(ws, symbol, "impact", path, cwd, limit, output_budget())?;
+            Ok(json!({ "callers": callers, "tests": names, "suggested_cmd": cmd, "text": rendered }))
+        }
+        other => Err(format!("unknown xref mode `{other}` (def|refs|callers|callees|impact)")),
+    }
+}
+
 /// Zero-LSP cross-reference query (`def` | `refs` | `callers` | `callees` | `impact`).
 pub fn xref(
     ws: &Path,
@@ -896,46 +1045,7 @@ pub(crate) fn xref_budget(
         "impact" => {
             let entries = scan_workspace_index(ws, ws);
             let defs = find_defs(&entries, symbol, scope_rel.as_deref());
-            let grouped = collect_refs_parallel(ws, leaf, want_cont, scope_full.as_deref(), true);
-            let mut prod_callers: Vec<(String, usize, String)> = Vec::new();
-            let mut test_callers: Vec<(String, usize, String)> = Vec::new();
-            let mut caller_names: Vec<String> = Vec::new();
-            for (rel, _, _, hits) in &grouped {
-                for h in hits {
-                    let who = h.enclosing.clone().unwrap_or_else(|| format!("line {}", h.line));
-                    if h.kind == RefKind::Test || is_test_path(rel) {
-                        test_callers.push((rel.clone(), h.line, who));
-                    } else {
-                        if let Some(enc) = &h.enclosing {
-                            if let Some(nm) = enc.split_whitespace().nth(1) {
-                                let clean = nm.rsplit("::").next().unwrap_or(nm).to_string();
-                                if !caller_names.contains(&clean) {
-                                    caller_names.push(clean);
-                                }
-                            }
-                        }
-                        prod_callers.push((rel.clone(), h.line, who));
-                    }
-                }
-            }
-            // 1-hop test discovery via direct callers if no direct test callers found.
-            let mut indirect_tests: Vec<(String, String)> = Vec::new();
-            if test_callers.len() < 5 {
-                for cn in caller_names.iter().take(5) {
-                    let sub = collect_refs_parallel(ws, cn, None, None, false);
-                    for (rel, _, _, hits) in sub {
-                        for h in hits {
-                            if h.kind == RefKind::Test || is_test_path(&rel) {
-                                let label = h.enclosing.unwrap_or_else(|| format!("line {}", h.line));
-                                let pair = (rel.clone(), label);
-                                if !indirect_tests.contains(&pair) {
-                                    indirect_tests.push(pair);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (prod_callers, test_callers, indirect_tests) = impact_data(ws, leaf, want_cont, scope_full.as_deref());
 
             let mut out = format!("# Impact analysis for `{symbol}`\n");
             if !defs.is_empty() {
